@@ -521,7 +521,7 @@ func (c *Client) handleIncomingMessageNode(ctx context.Context, node *waBinary.N
 		c.onMessageNode(ctx, node)
 		return
 	}
-	c.emit(EventRawNode{Node: node})
+	c.decryptAndDispatchMessage(ctx, node)
 }
 
 func (c *Client) sendNode(ctx context.Context, n waBinary.Node) error {
