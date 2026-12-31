@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -100,9 +101,9 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	ctx := context.Background()
 	if len(rest) == 0 {
-		// Bare `budgie` launches the TUI once implemented.
-		return runUnimplemented(out, "tui", cfg)
+		return runTUI(ctx, out, cfg)
 	}
 
 	cmd, subArgs := rest[0], rest[1:]
@@ -110,18 +111,36 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "help":
 		printRootUsage(out)
 		return 0
-	case "auth", "daemon", "chats", "messages", "search", "tail", "send", "react", "reply", "read", "tui":
-		_ = subArgs
-		return runUnimplemented(out, cmd, cfg)
+	case "auth":
+		return runAuth(ctx, out, cfg, subArgs)
+	case "daemon":
+		return runDaemon(ctx, out, cfg, subArgs)
+	case "chats":
+		return runChats(ctx, out, cfg, subArgs)
+	case "messages":
+		return runMessages(ctx, out, cfg, subArgs)
+	case "search":
+		return runSearch(ctx, out, cfg, subArgs)
+	case "tail":
+		return runTail(ctx, out, cfg, subArgs)
+	case "send":
+		return runSend(ctx, out, cfg, stdin, subArgs)
+	case "react":
+		return runReact(ctx, out, cfg, subArgs)
+	case "reply":
+		return runReply(ctx, out, cfg, subArgs)
+	case "read":
+		return runRead(ctx, out, cfg, subArgs)
+	case "tui":
+		return runTUI(ctx, out, cfg)
 	default:
 		out.Errorf("budgie: unknown command %q (run 'budgie --help' for usage)\n", cmd)
 		return 2
 	}
 }
 
-func runUnimplemented(out *Output, cmd string, cfg config.Config) int {
-	_ = cfg
-	out.Errorf("budgie: command %q is not implemented yet\n", cmd)
+func runTUI(_ context.Context, out *Output, _ config.Config) int {
+	out.Errorf("budgie: interactive TUI coming in next step\n")
 	return 1
 }
 
