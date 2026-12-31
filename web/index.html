@@ -1,0 +1,946 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="budgie" class="scroll-smooth">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>budgie — Local-First Open-Source WhatsApp CLI &amp; TUI</title>
+  <meta name="description" content="budgie is an open-source, local-first, daemonized WhatsApp CLI and TUI written from scratch in pure Go. Zero Electron, zero telemetry, <8ms CLI latency, <1ms SQLite FTS5 search." />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+
+  <!-- DaisyUI v5 + Tailwind CSS v4 (Browser CDN, zero build step) -->
+  <link href="https://cdn.jsdelivr.net/npm/daisyui@5" rel="stylesheet" type="text/css" />
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+
+  <!-- Alpine.js v3 -->
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.8/dist/cdn.min.js"></script>
+
+  <style>
+    /* High-contrast obsidian dark theme tokens for DaisyUI v5 & custom surfaces */
+    :root,
+    [data-theme="budgie"] {
+      color-scheme: dark;
+
+      /* DaisyUI v5 theme variables */
+      --color-base-100: #090c10;
+      --color-base-200: #11161f;
+      --color-base-300: #161d29;
+      --color-base-content: #f0f4f8;
+
+      --color-primary: #10b981;
+      --color-primary-content: #03150e;
+
+      --color-secondary: #161d29;
+      --color-secondary-content: #f0f4f8;
+
+      --color-accent: #34d399;
+      --color-accent-content: #03150e;
+
+      --color-neutral: #161d29;
+      --color-neutral-content: #f0f4f8;
+
+      --color-info: #38bdf8;
+      --color-info-content: #04131d;
+      --color-success: #34d399;
+      --color-success-content: #03150e;
+      --color-warning: #fbbf24;
+      --color-warning-content: #1c1303;
+      --color-error: #f87171;
+      --color-error-content: #1f0606;
+
+      --radius-selector: 0.5rem;
+      --radius-field: 0.5rem;
+      --radius-box: 0.75rem;
+      --border: 1px;
+      --depth: 0;
+      --noise: 0;
+
+      /* Explicit surface & contrast hierarchy */
+      --bg-canvas: #090c10;
+      --bg-surface: #11161f;
+      --bg-elevated: #161d29;
+      --border-hairline: #232d3f;
+      --border-hover: #33425c;
+      --text-primary: #f0f4f8;
+      --text-secondary: #9fb0c3;
+      --text-subtle: #7d91a8;
+      --accent-emerald: #34d399;
+      --accent-emerald-solid: #10b981;
+    }
+
+    html, body {
+      background-color: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    code, pre, kbd, .font-mono {
+      font-family: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+
+    /* Ultra-subtle top ambient hairline glow (keeps canvas pure obsidian) */
+    .hero-glow {
+      background: radial-gradient(60% 45% at 50% 0%, rgba(16, 185, 129, 0.08) 0%, rgba(9, 12, 16, 0) 100%);
+    }
+
+    /* Prevent Alpine flash before hydration */
+    [x-cloak] {
+      display: none !important;
+    }
+
+    /* Crisp dark scrollbars inside code blocks */
+    pre::-webkit-scrollbar,
+    .tui-scroll::-webkit-scrollbar {
+      height: 6px;
+      width: 6px;
+    }
+    pre::-webkit-scrollbar-track,
+    .tui-scroll::-webkit-scrollbar-track {
+      background: #11161f;
+    }
+    pre::-webkit-scrollbar-thumb,
+    .tui-scroll::-webkit-scrollbar-thumb {
+      background: #232d3f;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+
+<body class="min-h-screen bg-[#090c10] text-[#f0f4f8] selection:bg-[#10b981]/30 selection:text-[#f0f4f8]" x-data="budgiePage()">
+
+  <!-- Top Navigation -->
+  <header class="sticky top-0 z-40 border-b border-[#232d3f] bg-[#090c10]/90 backdrop-blur-md">
+    <div class="mx-auto flex h-16 max-w-5xl items-center justify-between px-5 sm:px-6">
+      <a href="#" class="flex items-center gap-2.5 text-[#f0f4f8] transition-opacity hover:opacity-90">
+        <span class="flex h-7 w-7 items-center justify-center rounded-md border border-[#232d3f] bg-[#11161f]">
+          <svg class="h-4 w-4" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M8 10.5L15 16L8 21.5" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M17.5 21.5H24" stroke="#f0f4f8" stroke-width="3" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span class="font-mono text-base font-semibold tracking-tight">budgie</span>
+        <span class="badge badge-sm hidden border border-[#10b981]/30 bg-[#10b981]/10 font-mono text-[11px] font-medium text-[#34d399] sm:inline-flex">
+          pure go
+        </span>
+      </a>
+
+      <nav class="hidden items-center gap-7 text-sm text-[#9fb0c3] md:flex" aria-label="Primary">
+        <a href="#showcase" class="transition-colors hover:text-[#f0f4f8]">Terminal</a>
+        <a href="#features" class="transition-colors hover:text-[#f0f4f8]">Features</a>
+        <a href="#open-source" class="transition-colors hover:text-[#f0f4f8]">Open Source</a>
+        <a href="#install" class="transition-colors hover:text-[#f0f4f8]">Install</a>
+      </nav>
+
+      <div class="flex items-center gap-2.5">
+        <a href="#open-source" class="btn btn-sm h-9 border border-[#232d3f] bg-[#11161f] px-3.5 font-normal text-[#f0f4f8] hover:border-[#33425c] hover:bg-[#161d29]">
+          <svg class="h-4 w-4 text-[#9fb0c3]" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+          </svg>
+          <span>View Source</span>
+        </a>
+        <a href="#install" class="btn btn-sm h-9 border-0 bg-[#10b981] px-3.5 font-medium text-[#03150e] hover:bg-[#34d399]">
+          Quick Start
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="hero-glow">
+    <!-- Hero Section -->
+    <section class="mx-auto max-w-5xl px-5 pb-12 pt-16 sm:px-6 sm:pb-14 sm:pt-24">
+      <div class="max-w-3xl">
+        <div class="mb-6 inline-flex items-center gap-2 rounded-full border border-[#232d3f] bg-[#11161f] px-3.5 py-1.5 text-xs text-[#9fb0c3]">
+          <span class="h-2 w-2 rounded-full bg-[#34d399]" aria-hidden="true"></span>
+          <span class="font-mono text-[#f0f4f8]">Open Source</span>
+          <span class="text-[#232d3f]">|</span>
+          <span>Pure Go (<code class="text-[#f0f4f8]">CGO_ENABLED=0</code>)</span>
+          <span class="hidden text-[#232d3f] sm:inline">|</span>
+          <span class="hidden sm:inline">Zero Telemetry</span>
+        </div>
+
+        <h1 class="text-4xl font-semibold tracking-tight text-[#f0f4f8] sm:text-5xl lg:text-[3.35rem] lg:leading-[1.08]">
+          Local-first WhatsApp<br class="hidden sm:inline" />
+          CLI &amp; TUI, built in pure Go.
+        </h1>
+
+        <p class="mt-6 max-w-2xl text-base leading-relaxed text-[#9fb0c3] sm:text-lg">
+          <code class="rounded bg-[#161d29] px-1.5 py-0.5 text-[0.92em] text-[#f0f4f8]">budgie</code> is a fast, daemonized WhatsApp client implementing the Multi-Device Web protocol from scratch. No Electron, no external relays, no CGO — just a single 12&nbsp;MB binary with instant local FTS5 search, Unix-pipeable JSON commands, and a Vim-first 3-pane TUI.
+        </p>
+
+        <div class="mt-8 flex flex-wrap items-center gap-3">
+          <a href="#install" class="btn h-11 border-0 bg-[#10b981] px-5 font-medium text-[#03150e] hover:bg-[#34d399]">
+            Quick Start
+            <svg class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M3 10a.75.75 0 01.75-.75h10.638L10.23 5.29a.75.75 0 111.04-1.08l5.5 5.25a.75.75 0 010 1.08l-5.5 5.25a.75.75 0 11-1.04-1.08l4.158-3.96H3.75A.75.75 0 013 10z" clip-rule="evenodd" />
+            </svg>
+          </a>
+          <a href="#open-source" class="btn h-11 border border-[#232d3f] bg-[#11161f] px-5 font-normal text-[#f0f4f8] hover:border-[#33425c] hover:bg-[#161d29]">
+            Inspect Architecture &amp; Source
+          </a>
+          <button
+            type="button"
+            @click="copy('hero-cmd', 'budgie auth login && budgie')"
+            class="btn h-11 border border-[#232d3f] bg-[#090c10] px-4 font-mono text-xs font-normal text-[#9fb0c3] hover:border-[#33425c] hover:bg-[#11161f] hover:text-[#f0f4f8]"
+            aria-label="Copy quick command"
+          >
+            <span class="text-[#34d399]">$</span>
+            <span>budgie auth login &amp;&amp; budgie</span>
+            <span class="ml-1 text-[11px] font-sans" :class="copiedKey === 'hero-cmd' ? 'text-[#34d399]' : 'text-[#7d91a8]'" x-text="copiedKey === 'hero-cmd' ? 'Copied' : 'Copy'"></span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Measured Metrics Strip -->
+      <div class="mt-14 grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-[#232d3f] bg-[#232d3f] lg:grid-cols-4">
+        <div class="bg-[#11161f] p-5 sm:p-6">
+          <div class="flex items-baseline gap-1 font-mono text-2xl font-semibold tracking-tight text-[#f0f4f8] sm:text-[1.7rem]">
+            <span class="text-[#34d399]">&lt;</span><span>8ms</span>
+          </div>
+          <p class="mt-1.5 text-sm font-medium text-[#f0f4f8]">Cold CLI latency</p>
+          <p class="mt-0.5 text-xs text-[#9fb0c3]">Warm local Unix socket daemon</p>
+        </div>
+
+        <div class="bg-[#11161f] p-5 sm:p-6">
+          <div class="flex items-baseline gap-1 font-mono text-2xl font-semibold tracking-tight text-[#f0f4f8] sm:text-[1.7rem]">
+            <span class="text-[#34d399]">&lt;</span><span>1ms</span>
+          </div>
+          <p class="mt-1.5 text-sm font-medium text-[#f0f4f8]">FTS5 message search</p>
+          <p class="mt-0.5 text-xs text-[#9fb0c3]">0.25ms across 50k local messages</p>
+        </div>
+
+        <div class="bg-[#11161f] p-5 sm:p-6">
+          <div class="flex items-baseline gap-1 font-mono text-2xl font-semibold tracking-tight text-[#f0f4f8] sm:text-[1.7rem]">
+            <span class="text-[#34d399]">~</span><span>18 MB</span>
+          </div>
+          <p class="mt-1.5 text-sm font-medium text-[#f0f4f8]">Idle daemon RSS</p>
+          <p class="mt-0.5 text-xs text-[#9fb0c3]">Pooled buffers, lean protowire</p>
+        </div>
+
+        <div class="bg-[#11161f] p-5 sm:p-6">
+          <div class="flex items-baseline gap-1 font-mono text-2xl font-semibold tracking-tight text-[#f0f4f8] sm:text-[1.7rem]">
+            <span>12 MB</span>
+          </div>
+          <p class="mt-1.5 text-sm font-medium text-[#f0f4f8]">Single static binary</p>
+          <p class="mt-0.5 text-xs text-[#9fb0c3]">Pure Go, zero CGO or runtime deps</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Terminal Showcase -->
+    <section id="showcase" class="mx-auto max-w-5xl px-5 py-10 sm:px-6 sm:py-14">
+      <div class="mb-5 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+        <div>
+          <p class="font-mono text-xs uppercase tracking-widest text-[#34d399]">Interactive Preview</p>
+          <h2 class="mt-1.5 text-2xl font-semibold tracking-tight text-[#f0f4f8]">One binary. Scriptable CLI &amp; Vim-first TUI.</h2>
+        </div>
+
+        <!-- DaisyUI Tabs -->
+        <div role="tablist" class="tabs tabs-box border border-[#232d3f] bg-[#11161f] p-1">
+          <button
+            type="button"
+            role="tab"
+            @click="activeTab = 'cli'"
+            :aria-selected="activeTab === 'cli'"
+            class="tab h-8 rounded-md px-3.5 text-xs font-medium transition-colors"
+            :class="activeTab === 'cli' ? 'bg-[#10b981] text-[#03150e] font-semibold' : 'text-[#9fb0c3] hover:text-[#f0f4f8]'"
+          >
+            CLI / Automation
+          </button>
+          <button
+            type="button"
+            role="tab"
+            @click="activeTab = 'tui'"
+            :aria-selected="activeTab === 'tui'"
+            class="tab h-8 rounded-md px-3.5 text-xs font-medium transition-colors"
+            :class="activeTab === 'tui' ? 'bg-[#10b981] text-[#03150e] font-semibold' : 'text-[#9fb0c3] hover:text-[#f0f4f8]'"
+          >
+            Interactive TUI
+          </button>
+          <button
+            type="button"
+            role="tab"
+            @click="activeTab = 'arch'"
+            :aria-selected="activeTab === 'arch'"
+            class="tab h-8 rounded-md px-3.5 text-xs font-medium transition-colors"
+            :class="activeTab === 'arch' ? 'bg-[#10b981] text-[#03150e] font-semibold' : 'text-[#9fb0c3] hover:text-[#f0f4f8]'"
+          >
+            Architecture
+          </button>
+        </div>
+      </div>
+
+      <!-- Terminal Frame -->
+      <div class="overflow-hidden rounded-xl border border-[#232d3f] bg-[#11161f]">
+        <!-- Window Chrome -->
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#232d3f] bg-[#161d29] px-4 py-2.5">
+          <div class="flex items-center gap-3">
+            <div class="flex items-center gap-1.5" aria-hidden="true">
+              <span class="h-2.5 w-2.5 rounded-full bg-[#33425c]"></span>
+              <span class="h-2.5 w-2.5 rounded-full bg-[#33425c]"></span>
+              <span class="h-2.5 w-2.5 rounded-full bg-[#33425c]"></span>
+            </div>
+            <span class="font-mono text-xs text-[#9fb0c3]" x-text="windowTitle"></span>
+          </div>
+
+          <div class="flex items-center gap-2 font-mono text-[11px] text-[#9fb0c3]">
+            <span class="h-1.5 w-1.5 rounded-full bg-[#34d399]"></span>
+            <span>budgied · socket 0600</span>
+          </div>
+        </div>
+
+        <!-- TAB 1: CLI / AUTOMATION -->
+        <div x-show="activeTab === 'cli'" x-cloak class="p-4 sm:p-6">
+          <!-- Sub-command selector pills -->
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-[#232d3f] pb-4">
+            <div class="flex flex-wrap gap-2">
+              <template x-for="item in cliExamples" :key="item.id">
+                <button
+                  type="button"
+                  @click="activeCli = item.id"
+                  class="rounded-md border px-2.5 py-1 font-mono text-xs transition-colors"
+                  :class="activeCli === item.id
+                    ? 'border-[#10b981]/50 bg-[#10b981]/15 text-[#34d399]'
+                    : 'border-[#232d3f] bg-[#090c10] text-[#9fb0c3] hover:border-[#33425c] hover:text-[#f0f4f8]'"
+                  x-text="item.label"
+                ></button>
+              </template>
+            </div>
+
+            <button
+              type="button"
+              @click="copy('cli-active', currentCli.command)"
+              class="btn btn-xs h-7 border border-[#232d3f] bg-[#161d29] font-mono text-[11px] font-normal text-[#f0f4f8] hover:border-[#33425c] hover:bg-[#1e2736]"
+            >
+              <span x-text="copiedKey === 'cli-active' ? '✓ Copied' : 'Copy command'"></span>
+            </button>
+          </div>
+
+          <!-- Active CLI output -->
+          <div class="mockup-code rounded-lg border border-[#232d3f] bg-[#090c10] py-4 text-xs sm:text-[13px] before:hidden">
+            <pre data-prefix="$" class="text-[#f0f4f8]"><code x-text="currentCli.command"></code></pre>
+            <template x-for="(line, idx) in currentCli.lines" :key="idx">
+              <pre :data-prefix="line.prefix || ' '" :class="line.cls || 'text-[#9fb0c3]'"><code x-text="line.text"></code></pre>
+            </template>
+          </div>
+
+          <div class="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[#9fb0c3]">
+            <p x-text="currentCli.note"></p>
+            <span class="font-mono text-[#7d91a8]">non-TTY auto-strips ANSI · exit 0/1/2</span>
+          </div>
+        </div>
+
+        <!-- TAB 2: INTERACTIVE TUI -->
+        <div
+          x-show="activeTab === 'tui'"
+          x-cloak
+          tabindex="0"
+          @keydown.j.prevent="stepChat(1)"
+          @keydown.k.prevent="stepChat(-1)"
+          @keydown.arrow-down.prevent="stepChat(1)"
+          @keydown.arrow-up.prevent="stepChat(-1)"
+          class="p-4 outline-none focus-visible:ring-1 focus-visible:ring-[#10b981]/50 sm:p-5"
+        >
+          <div class="overflow-hidden rounded-lg border border-[#232d3f] bg-[#090c10] font-mono text-xs">
+            <!-- TUI Top Bar -->
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#232d3f] bg-[#161d29] px-3 py-2 text-[11px]">
+              <div class="flex items-center gap-2">
+                <span class="font-semibold text-[#34d399]">budgie</span>
+                <span class="text-[#7d91a8]">·</span>
+                <span class="text-[#f0f4f8]">connected (Noise_XX)</span>
+              </div>
+              <div class="flex items-center gap-3 text-[#9fb0c3]">
+                <span>SQLite WAL+FTS5</span>
+                <span class="hidden sm:inline">Kitty/Sixel ready</span>
+              </div>
+            </div>
+
+            <!-- 3-Pane Layout (Sidebar + Timeline/Composer) -->
+            <div class="grid min-h-[300px] grid-cols-1 md:grid-cols-12">
+              <!-- Sidebar (~28% = 4 cols) -->
+              <aside class="border-b border-[#232d3f] bg-[#0d1118] md:col-span-4 md:border-b-0 md:border-r">
+                <div class="flex items-center justify-between border-b border-[#232d3f] px-3 py-2 text-[11px] text-[#9fb0c3]">
+                  <span>CHATS</span>
+                  <span class="text-[#7d91a8]">click or j/k</span>
+                </div>
+                <ul class="divide-y divide-[#232d3f]/60">
+                  <template x-for="chat in tuiChats" :key="chat.id">
+                    <li>
+                      <button
+                        type="button"
+                        @click="activeChatId = chat.id"
+                        class="flex w-full items-start justify-between gap-2 px-3 py-2.5 text-left transition-colors"
+                        :class="activeChatId === chat.id ? 'bg-[#161d29] text-[#f0f4f8] border-l-2 border-[#34d399]' : 'text-[#9fb0c3] hover:bg-[#11161f]'"
+                      >
+                        <div class="min-w-0">
+                          <div class="flex items-center gap-1.5">
+                            <span x-show="chat.pinned" class="text-[#34d399]">*</span>
+                            <span class="truncate font-medium" :class="activeChatId === chat.id ? 'text-[#f0f4f8]' : 'text-[#cbd5e1]'" x-text="chat.name"></span>
+                          </div>
+                          <p class="mt-0.5 truncate text-[11px] text-[#7d91a8]" x-text="chat.preview"></p>
+                        </div>
+                        <div class="flex shrink-0 flex-col items-end gap-1">
+                          <span class="text-[10px] text-[#7d91a8]" x-text="chat.time"></span>
+                          <span
+                            x-show="chat.unread > 0"
+                            class="rounded bg-[#10b981]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#34d399]"
+                            x-text="chat.unread"
+                          ></span>
+                        </div>
+                      </button>
+                    </li>
+                  </template>
+                </ul>
+              </aside>
+
+              <!-- Main Timeline + Composer (~72% = 8 cols) -->
+              <div class="flex flex-col justify-between md:col-span-8">
+                <!-- Active Chat Header -->
+                <div class="flex items-center justify-between border-b border-[#232d3f] px-4 py-2 text-[11px]">
+                  <div class="flex items-center gap-2">
+                    <span class="font-semibold text-[#f0f4f8]" x-text="currentChat.name"></span>
+                    <span class="text-[#7d91a8]" x-text="currentChat.meta"></span>
+                  </div>
+                  <span class="text-[#34d399]" x-text="currentChat.status"></span>
+                </div>
+
+                <!-- Messages -->
+                <div class="tui-scroll flex-1 space-y-3 overflow-y-auto px-4 py-3.5 text-xs leading-relaxed">
+                  <template x-for="(msg, idx) in currentChat.messages" :key="idx">
+                    <div>
+                      <div class="flex items-baseline gap-2">
+                        <span class="text-[11px] text-[#7d91a8]" x-text="msg.time"></span>
+                        <span class="font-semibold" :class="msg.me ? 'text-[#34d399]' : 'text-[#f0f4f8]'" x-text="msg.sender"></span>
+                        <span x-show="msg.ticks" class="text-[11px] text-[#34d399]" x-text="msg.ticks"></span>
+                      </div>
+
+                      <!-- Optional Reply Quote -->
+                      <div x-show="msg.quote" class="mt-1 border-l-2 border-[#33425c] pl-2.5 text-[11px] text-[#9fb0c3]" x-text="msg.quote"></div>
+
+                      <!-- Message Text -->
+                      <p class="mt-0.5 text-[#d7e0ea]" x-text="msg.text"></p>
+
+                      <!-- Optional Lazy Media Chip -->
+                      <div x-show="msg.media" class="mt-1.5 inline-flex items-center gap-2 rounded border border-[#232d3f] bg-[#11161f] px-2.5 py-1 text-[11px] text-[#9fb0c3]">
+                        <span class="text-[#34d399]">[media]</span>
+                        <span x-text="msg.media"></span>
+                      </div>
+
+                      <!-- Optional Aggregated Reactions -->
+                      <div x-show="msg.reactions" class="mt-1 flex gap-1.5">
+                        <span class="rounded border border-[#232d3f] bg-[#161d29] px-1.5 py-0.5 text-[11px] text-[#f0f4f8]" x-text="msg.reactions"></span>
+                      </div>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Composer Bar -->
+                <div class="border-t border-[#232d3f] bg-[#11161f] px-4 py-2.5">
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <div class="truncate">
+                      <span class="text-[#34d399]">&gt;</span>
+                      <span class="ml-1.5 text-[#f0f4f8]" x-text="currentChat.draft"></span>
+                      <span class="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-[#34d399] align-middle"></span>
+                    </div>
+                    <span class="shrink-0 text-[10px] text-[#7d91a8]">draft persisted · Alt+Enter newline</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TUI Keybinding Bar -->
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-[#232d3f] bg-[#161d29] px-3.5 py-2 text-[11px] text-[#9fb0c3]">
+              <span class="inline-flex items-center gap-1"><kbd class="kbd kbd-xs border-[#232d3f] bg-[#090c10] text-[#f0f4f8]">j/k</kbd> nav</span>
+              <span class="inline-flex items-center gap-1"><kbd class="kbd kbd-xs border-[#232d3f] bg-[#090c10] text-[#f0f4f8]">/</kbd> jump</span>
+              <span class="inline-flex items-center gap-1"><kbd class="kbd kbd-xs border-[#232d3f] bg-[#090c10] text-[#f0f4f8]">Ctrl+F</kbd> FTS5 search</span>
+              <span class="inline-flex items-center gap-1"><kbd class="kbd kbd-xs border-[#232d3f] bg-[#090c10] text-[#f0f4f8]">r</kbd> reply</span>
+              <span class="inline-flex items-center gap-1"><kbd class="kbd kbd-xs border-[#232d3f] bg-[#090c10] text-[#f0f4f8]">e</kbd> react</span>
+              <span class="inline-flex items-center gap-1"><kbd class="kbd kbd-xs border-[#232d3f] bg-[#090c10] text-[#f0f4f8]">y</kbd> yank</span>
+              <span class="inline-flex items-center gap-1"><kbd class="kbd kbd-xs border-[#232d3f] bg-[#090c10] text-[#f0f4f8]">o</kbd> preview</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: ARCHITECTURE -->
+        <div x-show="activeTab === 'arch'" x-cloak class="p-4 sm:p-6">
+          <div class="overflow-x-auto rounded-lg border border-[#232d3f] bg-[#090c10] p-4 sm:p-5">
+            <pre class="font-mono text-xs leading-6 text-[#cbd5e1] sm:text-[13px]"><code><span class="text-[#f0f4f8]">┌──────────────────────────┐</span>       <span class="text-[#f0f4f8]">┌──────────────────────────────┐</span>
+<span class="text-[#f0f4f8]">│  budgie CLI (&lt;8ms cold)  │</span>       <span class="text-[#f0f4f8]">│  budgie TUI (Bubble Tea)     │</span>
+<span class="text-[#9fb0c3]">│  --json · pipes · tail   │</span>       <span class="text-[#9fb0c3]">│  3-pane · Vim · Kitty/Sixel  │</span>
+<span class="text-[#f0f4f8]">└────────────┬─────────────┘</span>       <span class="text-[#f0f4f8]">└──────────────┬───────────────┘</span>
+             │                                    │
+             └──────────────┐      ┌──────────────┘
+                            ▼      ▼
+            <span class="text-[#34d399]">$XDG_RUNTIME_DIR/budgie.sock (0600 · NDJSON)</span>
+                               │
+                               ▼
+<span class="text-[#f0f4f8]">┌─────────────────────────────────────────────────────────────────┐</span>
+<span class="text-[#f0f4f8]">│  budgied  —  Auto-Spawned Local Daemon (~18 MB idle RSS)        │</span>
+<span class="text-[#f0f4f8]">├───────────────────────────────┬─────────────────────────────────┤</span>
+<span class="text-[#9fb0c3]">│  Pure-Go SQLite (WAL + FTS5)  │  Pure-Go Multi-Device WA Stack  │</span>
+<span class="text-[#9fb0c3]">│  • Single writer + RO pool    │  • Noise_XX_25519_AESGCM_SHA256 │</span>
+<span class="text-[#9fb0c3]">│  • 0.25ms search @ 50k msgs   │  • Signal X3DH / Double Ratchet │</span>
+<span class="text-[#9fb0c3]">│  • Streaming media TTL cache  │  • Sender Keys + Binary XML     │</span>
+<span class="text-[#9fb0c3]">│  • ~/.local/share/budgie 0600 │  • Sequential send queue jitter │</span>
+<span class="text-[#f0f4f8]">└───────────────────────────────┴────────────────┬────────────────┘</span>
+                                                 │
+                                                 ▼
+                               <span class="text-[#34d399]">wss://web.whatsapp.com/ws/chat</span>
+                               <span class="text-[#7d91a8]">(direct E2EE · zero third-party relays)</span></code></pre>
+          </div>
+
+          <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div class="rounded-lg border border-[#232d3f] bg-[#161d29]/60 px-3.5 py-2.5 text-xs">
+              <div class="font-mono font-medium text-[#f0f4f8]">0600 / 0700 by default</div>
+              <p class="mt-0.5 text-[#9fb0c3]">Unix socket, SQLite DB, and media cache strictly owner-only.</p>
+            </div>
+            <div class="rounded-lg border border-[#232d3f] bg-[#161d29]/60 px-3.5 py-2.5 text-xs">
+              <div class="font-mono font-medium text-[#f0f4f8]">Dual-pool SQLite WAL</div>
+              <p class="mt-0.5 text-[#9fb0c3]">Concurrent reads never stall on background history sync.</p>
+            </div>
+            <div class="rounded-lg border border-[#232d3f] bg-[#161d29]/60 px-3.5 py-2.5 text-xs">
+              <div class="font-mono font-medium text-[#f0f4f8]">Zero reflection codecs</div>
+              <p class="mt-0.5 text-[#9fb0c3]">Hand-crafted <code class="text-[#f0f4f8]">protowire</code> keeps binary tiny and startup instant.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Focused Feature Grid (6 tight items) -->
+    <section id="features" class="mx-auto max-w-5xl px-5 py-12 sm:px-6 sm:py-16">
+      <div class="mb-8 max-w-2xl">
+        <p class="font-mono text-xs uppercase tracking-widest text-[#34d399]">Design</p>
+        <h2 class="mt-1.5 text-2xl font-semibold tracking-tight text-[#f0f4f8] sm:text-3xl">
+          Engineered like a Unix tool, not a browser wrapper.
+        </h2>
+      </div>
+
+      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <!-- 1 -->
+        <article class="card rounded-xl border border-[#232d3f] bg-[#11161f] p-6 transition-colors hover:border-[#33425c]">
+          <div class="mb-4 flex h-9 w-9 items-center justify-center rounded-lg border border-[#232d3f] bg-[#161d29] font-mono text-xs text-[#34d399]">
+            01
+          </div>
+          <h3 class="text-base font-semibold text-[#f0f4f8]">Split Daemon + Thin Client</h3>
+          <p class="mt-2 text-sm leading-relaxed text-[#9fb0c3]">
+            An auto-spawned background daemon holds one persistent WhatsApp session and serves thin CLI/TUI clients over an NDJSON <code class="text-[#f0f4f8]">0600</code> Unix socket.
+          </p>
+        </article>
+
+        <!-- 2 -->
+        <article class="card rounded-xl border border-[#232d3f] bg-[#11161f] p-6 transition-colors hover:border-[#33425c]">
+          <div class="mb-4 flex h-9 w-9 items-center justify-center rounded-lg border border-[#232d3f] bg-[#161d29] font-mono text-xs text-[#34d399]">
+            02
+          </div>
+          <h3 class="text-base font-semibold text-[#f0f4f8]">Unix-Pipeable CLI &amp; Agents</h3>
+          <p class="mt-2 text-sm leading-relaxed text-[#9fb0c3]">
+            Structured <code class="text-[#f0f4f8]">--json</code> on every command, automatic ANSI stripping when piped, <code class="text-[#f0f4f8]">stdin</code> message piping, and live <code class="text-[#f0f4f8]">tail</code> event streams.
+          </p>
+        </article>
+
+        <!-- 3 -->
+        <article class="card rounded-xl border border-[#232d3f] bg-[#11161f] p-6 transition-colors hover:border-[#33425c]">
+          <div class="mb-4 flex h-9 w-9 items-center justify-center rounded-lg border border-[#232d3f] bg-[#161d29] font-mono text-xs text-[#34d399]">
+            03
+          </div>
+          <h3 class="text-base font-semibold text-[#f0f4f8]">Vim-First 3-Pane TUI</h3>
+          <p class="mt-2 text-sm leading-relaxed text-[#9fb0c3]">
+            Built on Bubble Tea. Adapts below 90 columns, renders Kitty &amp; Sixel inline image previews, persists per-chat drafts, and autocompletes <code class="text-[#f0f4f8]">@</code> mentions.
+          </p>
+        </article>
+
+        <!-- 4 -->
+        <article class="card rounded-xl border border-[#232d3f] bg-[#11161f] p-6 transition-colors hover:border-[#33425c]">
+          <div class="mb-4 flex h-9 w-9 items-center justify-center rounded-lg border border-[#232d3f] bg-[#161d29] font-mono text-xs text-[#34d399]">
+            04
+          </div>
+          <h3 class="text-base font-semibold text-[#f0f4f8]">Local SQLite WAL + FTS5</h3>
+          <p class="mt-2 text-sm leading-relaxed text-[#9fb0c3]">
+            Pure-Go <code class="text-[#f0f4f8]">modernc.org/sqlite</code> with a dedicated writer and concurrent read-only pool. Sub-millisecond full-text search without locking sync.
+          </p>
+        </article>
+
+        <!-- 5 -->
+        <article class="card rounded-xl border border-[#232d3f] bg-[#11161f] p-6 transition-colors hover:border-[#33425c]">
+          <div class="mb-4 flex h-9 w-9 items-center justify-center rounded-lg border border-[#232d3f] bg-[#161d29] font-mono text-xs text-[#34d399]">
+            05
+          </div>
+          <h3 class="text-base font-semibold text-[#f0f4f8]">From-Scratch Go Protocol</h3>
+          <p class="mt-2 text-sm leading-relaxed text-[#9fb0c3]">
+            Native <code class="text-[#f0f4f8]">Noise_XX</code>, Signal X3DH, Double Ratchet, Sender Keys, Binary XML, and streaming media crypto — all compiled with <code class="text-[#f0f4f8]">CGO_ENABLED=0</code>.
+          </p>
+        </article>
+
+        <!-- 6 -->
+        <article class="card rounded-xl border border-[#232d3f] bg-[#11161f] p-6 transition-colors hover:border-[#33425c]">
+          <div class="mb-4 flex h-9 w-9 items-center justify-center rounded-lg border border-[#232d3f] bg-[#161d29] font-mono text-xs text-[#34d399]">
+            06
+          </div>
+          <h3 class="text-base font-semibold text-[#f0f4f8]">Account-Safe Rate Queue</h3>
+          <p class="mt-2 text-sm leading-relaxed text-[#9fb0c3]">
+            Strictly local outbound queue with per-chat ordering, randomized 300–900ms human-like jitter, and deliberate omission of bulk-blast commands.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Open Source & Quick Start -->
+    <section id="open-source" class="mx-auto max-w-5xl px-5 py-12 sm:px-6 sm:py-16">
+      <div class="grid grid-cols-1 gap-6 lg:grid-cols-12">
+
+        <!-- Open-Source Positioning -->
+        <div class="flex flex-col justify-between rounded-xl border border-[#232d3f] bg-[#11161f] p-6 sm:p-7 lg:col-span-5">
+          <div>
+            <div class="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-widest text-[#34d399]">
+              <span class="h-1.5 w-1.5 rounded-full bg-[#34d399]"></span>
+              Open Source &amp; Local-First
+            </div>
+            <h2 class="mt-2.5 text-2xl font-semibold tracking-tight text-[#f0f4f8]">
+              Auditable from wire to disk.
+            </h2>
+            <p class="mt-3 text-sm leading-relaxed text-[#9fb0c3]">
+              Your keys, Signal sessions, and message history stay exclusively on your machine. Budgie connects directly to WhatsApp Multi-Device Web endpoints with zero telemetry and zero third-party bridge servers.
+            </p>
+
+            <dl class="mt-6 divide-y divide-[#232d3f] border-y border-[#232d3f] text-xs">
+              <div class="flex items-center justify-between gap-4 py-2.5">
+                <dt class="text-[#9fb0c3]">Build</dt>
+                <dd class="font-mono text-[#f0f4f8]">Pure Go · CGO_ENABLED=0</dd>
+              </div>
+              <div class="flex items-center justify-between gap-4 py-2.5">
+                <dt class="text-[#9fb0c3]">Encryption</dt>
+                <dd class="font-mono text-[#f0f4f8]">Noise_XX + Signal E2EE</dd>
+              </div>
+              <div class="flex items-center justify-between gap-4 py-2.5">
+                <dt class="text-[#9fb0c3]">Storage</dt>
+                <dd class="font-mono text-[#f0f4f8]">modernc.org/sqlite (FTS5)</dd>
+              </div>
+              <div class="flex items-center justify-between gap-4 py-2.5">
+                <dt class="text-[#9fb0c3]">Service</dt>
+                <dd class="font-mono text-[#f0f4f8]">launchd &amp; systemd --user</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="mt-6 flex flex-wrap items-center gap-3">
+            <!-- Update repoUrl in Alpine state below once published -->
+            <a
+              :href="repoUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-sm h-9 border border-[#232d3f] bg-[#161d29] px-4 font-normal text-[#f0f4f8] hover:border-[#33425c] hover:bg-[#1e2736]"
+            >
+              <svg class="h-4 w-4 text-[#9fb0c3]" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+              </svg>
+              <span>GitHub Repository</span>
+            </a>
+            <span class="font-mono text-xs text-[#7d91a8]">macOS &amp; Linux</span>
+          </div>
+        </div>
+
+        <!-- Quick Start / Install -->
+        <div id="install" class="rounded-xl border border-[#232d3f] bg-[#11161f] p-6 sm:p-7 lg:col-span-7">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p class="font-mono text-xs uppercase tracking-widest text-[#34d399]">Quick Start</p>
+              <h2 class="mt-1.5 text-2xl font-semibold tracking-tight text-[#f0f4f8]">
+                Build and pair in 30 seconds.
+              </h2>
+            </div>
+            <span class="badge badge-sm border border-[#232d3f] bg-[#161d29] font-mono text-[11px] text-[#9fb0c3]">
+              CGO_ENABLED=0
+            </span>
+          </div>
+
+          <div class="mt-6 space-y-4">
+            <template x-for="step in installSteps" :key="step.id">
+              <div class="rounded-lg border border-[#232d3f] bg-[#090c10] p-4">
+                <div class="mb-2 flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-2 text-xs">
+                    <span class="font-mono text-[#34d399]" x-text="step.num"></span>
+                    <span class="font-medium text-[#f0f4f8]" x-text="step.title"></span>
+                    <span class="hidden text-[#7d91a8] sm:inline" x-text="'· ' + step.hint"></span>
+                  </div>
+                  <button
+                    type="button"
+                    @click="copy(step.id, step.cmd)"
+                    class="btn btn-xs h-7 border border-[#232d3f] bg-[#161d29] font-mono text-[11px] font-normal hover:border-[#33425c] hover:bg-[#1e2736]"
+                    :class="copiedKey === step.id ? 'text-[#34d399] border-[#10b981]/40' : 'text-[#9fb0c3] hover:text-[#f0f4f8]'"
+                  >
+                    <span x-text="copiedKey === step.id ? '✓ Copied' : 'Copy'"></span>
+                  </button>
+                </div>
+                <pre class="overflow-x-auto font-mono text-xs text-[#f0f4f8] sm:text-[13px]"><code><span class="select-none text-[#34d399]">$ </span><span x-text="step.cmd"></span></code></pre>
+              </div>
+            </template>
+          </div>
+
+          <div class="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#232d3f] bg-[#161d29]/50 px-4 py-3 text-xs text-[#9fb0c3]">
+            <span>Want the daemon managed on login?</span>
+            <button
+              type="button"
+              @click="copy('daemon-install', './budgie daemon install')"
+              class="inline-flex items-center gap-2 font-mono text-[#f0f4f8] transition-colors hover:text-[#34d399]"
+            >
+              <span>./budgie daemon install</span>
+              <span class="text-[11px]" :class="copiedKey === 'daemon-install' ? 'text-[#34d399]' : 'text-[#7d91a8]'" x-text="copiedKey === 'daemon-install' ? '✓' : 'Copy'"></span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Minimal Footer -->
+  <footer class="mt-8 border-t border-[#232d3f] bg-[#090c10]">
+    <div class="mx-auto flex max-w-5xl flex-col items-start justify-between gap-4 px-5 py-8 text-xs text-[#9fb0c3] sm:flex-row sm:items-center sm:px-6">
+      <div class="flex items-center gap-2.5">
+        <span class="h-2 w-2 rounded-full bg-[#34d399]" aria-hidden="true"></span>
+        <span class="font-mono font-semibold text-[#f0f4f8]">budgie</span>
+        <span class="text-[#232d3f]">·</span>
+        <span>Local-first open-source WhatsApp CLI &amp; TUI</span>
+      </div>
+      <div class="flex flex-wrap items-center gap-5 font-mono text-[11px] text-[#7d91a8]">
+        <span>Pure Go</span>
+        <span>Zero Electron</span>
+        <span>Zero Telemetry</span>
+        <a :href="repoUrl" target="_blank" rel="noopener noreferrer" class="text-[#9fb0c3] transition-colors hover:text-[#f0f4f8]">Source</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    function budgiePage() {
+      // Replace with the canonical repository URL once published.
+      const repoUrl = "https://github.com/your-org/budgie";
+
+      return {
+        repoUrl,
+        activeTab: "cli",
+        activeCli: "chats",
+        activeChatId: "eng",
+        copiedKey: null,
+        copyTimer: null,
+
+        cliExamples: [
+          {
+            id: "chats",
+            label: "chats --json",
+            command: "budgie chats list --unread --limit 2 --json",
+            note: "Machine-readable JSON output for shell scripts, dashboards, and local AI agents.",
+            lines: [
+              { text: "[", cls: "text-[#7d91a8]" },
+              { text: '  { "jid": "120363042@g.us", "name": "Eng Core", "unread_count": 2, "last_message_preview": "FTS5 p95 is 0.25ms" },', cls: "text-[#9fb0c3]" },
+              { text: '  { "jid": "14155550192@s.whatsapp.net", "name": "Alice Chen", "unread_count": 1, "last_message_preview": "Binary built cleanly" }', cls: "text-[#9fb0c3]" },
+              { text: "]", cls: "text-[#7d91a8]" }
+            ]
+          },
+          {
+            id: "search",
+            label: "search",
+            command: 'budgie search "noise handshake" --limit 3',
+            note: "Queries local SQLite FTS5 index directly — sub-millisecond across 50,000 messages.",
+            lines: [
+              { text: "10:14  Eng Core     3EB0A91F  ...verified [Noise_XX] handshake cert chain against WACertPubKey...", cls: "text-[#cbd5e1]" },
+              { text: "09:42  Alice Chen   3EB08C20  ...zero-alloc [handshake] buffer reuse via sync.Pool looks solid...", cls: "text-[#cbd5e1]" },
+              { text: "Yesterday  Infra    3EB04D11  ...added loopback mock [Noise] [handshake] test under -race...", cls: "text-[#cbd5e1]" },
+              { text: "3 matches in 0.25ms (50,000 indexed)", cls: "text-[#34d399]" }
+            ]
+          },
+          {
+            id: "tail",
+            label: "tail | jq",
+            command: 'budgie tail --chat "Eng Core" --json | jq -r \'.message | "\\(.sender_jid): \\(.text_body)"\'',
+            note: "Line-buffered NDJSON event streaming pushed over the local 0600 Unix domain socket.",
+            lines: [
+              { text: "14155550192@s.whatsapp.net: Cold CLI benchmark just came back at 6.8ms", cls: "text-[#cbd5e1]" },
+              { text: "14155550148@s.whatsapp.net: Idle daemon RSS holding steady at 18.2 MB", cls: "text-[#cbd5e1]" },
+              { text: "14155550192@s.whatsapp.net: Ready to tag v0.1.0", cls: "text-[#34d399]" }
+            ]
+          },
+          {
+            id: "send",
+            label: "stdin pipe",
+            command: 'echo "deploy done (budgie v0.1.0)" | budgie send "Team"',
+            note: "Reads message body from stdin and routes through the sequential jittered outbound queue.",
+            lines: [
+              { text: "✓ Sent to Team (120363099@g.us) · id 3EB0F41C9A2B", cls: "text-[#34d399]" },
+              { text: "  queue: sequential · jitter: 410ms · e2ee: SenderKey v3", cls: "text-[#7d91a8]" }
+            ]
+          }
+        ],
+
+        tuiChats: [
+          {
+            id: "eng",
+            name: "Eng Core",
+            pinned: true,
+            unread: 2,
+            time: "10:18",
+            preview: "Alice: FTS5 p95 is 0.25ms",
+            meta: "6 members · group",
+            status: "Alice typing…",
+            draft: "@alice shipping 12 MB static binary now",
+            messages: [
+              {
+                time: "10:14",
+                sender: "Alice",
+                me: false,
+                text: "Did the 50k message FTS5 benchmark finish under -race?"
+              },
+              {
+                time: "10:16",
+                sender: "you",
+                me: true,
+                ticks: "✓✓",
+                quote: "▎ Alice: Did the 50k message FTS5 benchmark finish under -race?",
+                text: "Yep — 0.25ms query latency with 1 writer + 10 concurrent readers, zero SQLITE_BUSY.",
+                media: "pprof-rss.png · 1.4 MB · press 'o' to preview",
+                reactions: "🚀 2"
+              },
+              {
+                time: "10:18",
+                sender: "Marcus",
+                me: false,
+                text: "CGO_ENABLED=0 build is 12 MB flat. Ready to push."
+              }
+            ]
+          },
+          {
+            id: "alice",
+            name: "Alice Chen",
+            pinned: false,
+            unread: 1,
+            time: "09:51",
+            preview: "Kitty graphics QR looks razor sharp",
+            meta: "+1 415-555-0192 · E2EE",
+            status: "online",
+            draft: "Let's verify launchd plist lint next",
+            messages: [
+              {
+                time: "09:48",
+                sender: "Alice Chen",
+                me: false,
+                text: "Tested `budgie auth login` in Ghostty and tmux — QR scanned on the first frame."
+              },
+              {
+                time: "09:51",
+                sender: "you",
+                me: true,
+                ticks: "✓✓",
+                text: "Nice, half-block ANSI fallback handles non-Kitty terminals cleanly too.",
+                reactions: "👍 1"
+              }
+            ]
+          },
+          {
+            id: "infra",
+            name: "Infra Alerts",
+            pinned: false,
+            unread: 0,
+            time: "08:30",
+            preview: "deploy done (v0.1.0)",
+            meta: "3 members · muted",
+            status: "synced",
+            draft: "",
+            messages: [
+              {
+                time: "08:29",
+                sender: "ci-bot",
+                me: false,
+                text: "All 12 protocol + daemon suites passed on darwin/arm64 and linux/amd64."
+              },
+              {
+                time: "08:30",
+                sender: "you",
+                me: true,
+                ticks: "✓✓",
+                text: "deploy done (v0.1.0)"
+              }
+            ]
+          }
+        ],
+
+        installSteps: [
+          {
+            id: "step-build",
+            num: "01",
+            title: "Build static binary",
+            hint: "CGO_ENABLED=0 · 12 MB",
+            cmd: `git clone ${repoUrl}.git && cd budgie && make build`
+          },
+          {
+            id: "step-auth",
+            num: "02",
+            title: "Pair via terminal QR",
+            hint: "WhatsApp → Linked Devices",
+            cmd: "./budgie auth login"
+          },
+          {
+            id: "step-run",
+            num: "03",
+            title: "Launch interactive TUI",
+            hint: "auto-spawns local daemon",
+            cmd: "./budgie"
+          }
+        ],
+
+        get windowTitle() {
+          if (this.activeTab === "cli") return "~/budgie — zsh (cli)";
+          if (this.activeTab === "tui") return "budgie tui — 120×34";
+          return "budgied — local architecture";
+        },
+
+        get currentCli() {
+          return this.cliExamples.find((c) => c.id === this.activeCli) || this.cliExamples[0];
+        },
+
+        get currentChat() {
+          return this.tuiChats.find((c) => c.id === this.activeChatId) || this.tuiChats[0];
+        },
+
+        stepChat(delta) {
+          const idx = this.tuiChats.findIndex((c) => c.id === this.activeChatId);
+          const next = (idx + delta + this.tuiChats.length) % this.tuiChats.length;
+          this.activeChatId = this.tuiChats[next].id;
+        },
+
+        copy(key, text) {
+          const markCopied = () => {
+            this.copiedKey = key;
+            clearTimeout(this.copyTimer);
+            this.copyTimer = setTimeout(() => {
+              if (this.copiedKey === key) this.copiedKey = null;
+            }, 1800);
+          };
+
+          if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(text).then(markCopied).catch(() => this.fallbackCopy(text, markCopied));
+          } else {
+            this.fallbackCopy(text, markCopied);
+          }
+        },
+
+        fallbackCopy(text, onSuccess) {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            document.execCommand("copy");
+            onSuccess();
+          } catch (_) {
+            // Clipboard unavailable
+          }
+          document.body.removeChild(ta);
+        }
+      };
+    }
+  </script>
+</body>
+</html>
