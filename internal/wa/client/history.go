@@ -55,8 +55,15 @@ func IngestHistorySync(ctx context.Context, st *store.Store, hs wire.HistorySync
 		if conv.PNJID != "" && conv.LIDJID != "" {
 			_ = st.PutLIDMapping(ctx, conv.LIDJID, conv.PNJID)
 			chatJID = conv.PNJID
+		} else if conv.PNJID != "" {
+			if strings.HasSuffix(conv.ID, "@lid") {
+				_ = st.PutLIDMapping(ctx, conv.ID, conv.PNJID)
+			}
+			chatJID = conv.PNJID
+		} else if pn, ok := st.ResolvePNFromLID(chatJID); ok {
+			chatJID = pn
 		}
-		if chatJID == "" {
+		if chatJID == "" || chatJID == "status@broadcast" {
 			continue
 		}
 		name := conv.Name

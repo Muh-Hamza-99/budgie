@@ -89,12 +89,14 @@ type Model struct {
 	status        ipc.DaemonStatusResult
 	chats         []store.Chat
 	selectedChat  int
+	sidebarScroll int
 	activeChatJID string
 
-	messages     []store.Message
-	selectedMsg  int
-	participants []store.GroupParticipant
-	typing       map[string]time.Time // chatJID -> expiry
+	messages       []store.Message
+	selectedMsg    int
+	timelineScroll int
+	participants   []store.GroupParticipant
+	typing         map[string]time.Time // chatJID -> expiry
 
 	composer      string
 	replyTarget   *store.Message
@@ -235,9 +237,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.notice = "Error loading chats: " + msg.err.Error()
 			return m, nil
 		}
+		prevSelectedJID := ""
+		if m.selectedChat >= 0 && m.selectedChat < len(m.chats) {
+			prevSelectedJID = m.chats[m.selectedChat].JID
+		}
 		m.chats = msg.chats
+		if prevSelectedJID != "" {
+			for i, c := range m.chats {
+				if c.JID == prevSelectedJID {
+					m.selectedChat = i
+					break
+				}
+			}
+		}
 		if m.selectedChat >= len(m.chats) && len(m.chats) > 0 {
 			m.selectedChat = len(m.chats) - 1
+		}
+		if m.selectedChat < 0 {
+			m.selectedChat = 0
 		}
 		if m.activeChatJID == "" && len(m.chats) > 0 {
 			return m, m.openChat(m.chats[0], "")
@@ -252,6 +269,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.chatJID != m.activeChatJID {
 			return m, nil
 		}
+		prevMsgID := ""
+		wasAtBottom := len(m.messages) == 0 || m.selectedMsg >= len(m.messages)-1
+		if m.selectedMsg >= 0 && m.selectedMsg < len(m.messages) {
+			prevMsgID = m.messages[m.selectedMsg].ID
+		}
+
 		m.messages = msg.msgs
 		m.participants = msg.participants
 		if msg.jumpMsgID != "" {
@@ -261,10 +284,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
+		} else if !wasAtBottom && prevMsgID != "" {
+			// Keep user's scrolled-up position anchored on background refreshes.
+			found := false
+			for i, mm := range m.messages {
+				if mm.ID == prevMsgID {
+					m.selectedMsg = i
+					found = true
+					break
+				}
+			}
+			if !found && len(m.messages) > 0 {
+				m.selectedMsg = min(m.selectedMsg, len(m.messages)-1)
+			}
 		} else if len(m.messages) > 0 {
 			m.selectedMsg = len(m.messages) - 1
 		} else {
 			m.selectedMsg = 0
+			m.timelineScroll = 0
 		}
 		return m, nil
 
@@ -437,6 +474,12 @@ func (m *Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.selectedChat > 0 {
 			m.selectedChat--
 		}
+	case "ctrl+d", "pgdown":
+		if len(m.chats) > 0 {
+			m.selectedChat = min(len(m.chats)-1, m.selectedChat+10)
+		}
+	case "ctrl+u", "pgup":
+		m.selectedChat = max(0, m.selectedChat-10)
 	case "g":
 		m.selectedChat = 0
 	case "G":
@@ -466,6 +509,14 @@ func (m *Model) handleTimelineKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectedMsg--
 			m.inlinePreview = ""
 		}
+	case "ctrl+d", "pgdown":
+		if len(m.messages) > 0 {
+			m.selectedMsg = min(len(m.messages)-1, m.selectedMsg+8)
+			m.inlinePreview = ""
+		}
+	case "ctrl+u", "pgup":
+		m.selectedMsg = max(0, m.selectedMsg-8)
+		m.inlinePreview = ""
 	case "g":
 		m.selectedMsg = 0
 		m.inlinePreview = ""
@@ -731,6 +782,9 @@ func (m *Model) openChat(c store.Chat, jumpMsgID string) tea.Cmd {
 	}
 
 	m.activeChatJID = c.JID
+	m.messages = nil
+	m.selectedMsg = 0
+	m.timelineScroll = 0
 	m.composer = c.DraftText
 	m.replyTarget = nil
 	m.mentionActive = false

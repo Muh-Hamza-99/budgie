@@ -213,3 +213,70 @@ func TestTUIAdaptiveLayoutNavigationDraftsMentionsAndOverlays(t *testing.T) {
 		t.Fatal("expected typing indicator in header")
 	}
 }
+
+func TestTUIScrollingViewportAndHeightClamping(t *testing.T) {
+	ds := newMockDS()
+	// Populate 40 chats with wide emojis and 35 long multi-line messages.
+	ds.chats = nil
+	for i := 0; i < 40; i++ {
+		ds.chats = append(ds.chats, store.Chat{
+			JID:           "c" + string(rune('A'+i%26)) + string(rune('0'+i/26)) + "@s.whatsapp.net",
+			Name:          "🚀 Chat Name With Emoji And Very Long Title " + string(rune('0'+i%10)),
+			UnreadCount:   i % 5,
+			LastMessageTS: int64(1000 - i),
+		})
+	}
+	firstJID := ds.chats[0].JID
+	var msgs []store.Message
+	for i := 0; i < 35; i++ {
+		msgs = append(msgs, store.Message{
+			ID:        "MSG-" + string(rune('a'+i%26)) + string(rune('0'+i/26)),
+			ChatJID:   firstJID,
+			SenderJID: firstJID,
+			Timestamp: int64(1700000000 + i*60),
+			TextBody:  "Message #" + string(rune('A'+i%26)) + " — " + strings.Repeat("long wrapped text with 🎉 emoji ", 4),
+		})
+	}
+	msgs[0].TextBody = "OLDEST_MARKER_MSG_0"
+	msgs[34].TextBody = "NEWEST_MARKER_MSG_34"
+	ds.messages[firstJID] = msgs
+
+	m := NewModel(context.Background(), ds)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	execCmd(m, m.cmdLoadChats())
+
+	// 1. Rendered View() must NEVER exceed terminal height (prevents terminal ghosting/duplication).
+	viewBottom := m.View()
+	if lineCount := len(strings.Split(viewBottom, "\n")); lineCount > 24 {
+		t.Fatalf("view overflowed terminal height: got %d lines, want <= 24", lineCount)
+	}
+	if !strings.Contains(viewBottom, "NEWEST_MARKER_MSG_34") {
+		t.Fatalf("expected newest message visible at bottom:\n%s", viewBottom)
+	}
+
+	// 2. Scrolling to top ('g') in timeline MUST actually reveal OLDEST_MARKER_MSG_0!
+	m.focus = FocusTimeline
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	viewTop := m.View()
+	if lineCount := len(strings.Split(viewTop, "\n")); lineCount > 24 {
+		t.Fatalf("scrolled top view overflowed height: got %d lines", lineCount)
+	}
+	if !strings.Contains(viewTop, "OLDEST_MARKER_MSG_0") {
+		t.Fatalf("scrolling to top did not reveal oldest message:\n%s", viewTop)
+	}
+
+	// 3. Background reload must preserve scrolled-up position instead of snapping to bottom!
+	m.Update(messagesLoadedMsg{chatJID: firstJID, msgs: msgs})
+	if m.selectedMsg != 0 {
+		t.Fatalf("background refresh reset selectedMsg to %d, want 0", m.selectedMsg)
+	}
+
+	// 4. Scrolling sidebar down 30 items must stay strictly within 24 lines.
+	m.focus = FocusSidebar
+	for i := 0; i < 30; i++ {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		if lc := len(strings.Split(m.View(), "\n")); lc > 24 {
+			t.Fatalf("sidebar scroll step %d overflowed height: %d > 24", i, lc)
+		}
+	}
+}
