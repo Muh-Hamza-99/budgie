@@ -1,0 +1,22 @@
+# Reference checkout (ignored)
+whatsmeow/
+
+# Binaries & build outputs
+/budgie
+/budgied
+/bin/
+*.exe
+*.out
+*.test
+
+# Local databases & runtime files
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.log
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
