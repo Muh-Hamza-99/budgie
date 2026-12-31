@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -44,36 +45,59 @@ func (c *Client) decryptAndDispatchMessage(ctx context.Context, node *waBinary.N
 	if hasParticipant {
 		senderJID = participantJID
 	}
-	// Resolve LID <-> PN if available.
+	recipientJID, hasRecipient := node.AttrJID("recipient")
+
+	// Resolve LID <-> PN mappings from all standard WhatsApp stanza alt-JID attributes.
 	if senderAlt, ok := node.AttrJID("sender_pn"); ok && senderJID.IsLID() {
 		_ = c.store.PutLIDMapping(ctx, senderJID.ToNonAD().String(), senderAlt.ToNonAD().String())
 	} else if senderLID, ok := node.AttrJID("sender_lid"); ok && !senderJID.IsLID() {
 		_ = c.store.PutLIDMapping(ctx, senderLID.ToNonAD().String(), senderJID.ToNonAD().String())
 	}
+	if partPN, ok := node.AttrJID("participant_pn"); ok && hasParticipant && participantJID.IsLID() {
+		_ = c.store.PutLIDMapping(ctx, participantJID.ToNonAD().String(), partPN.ToNonAD().String())
+	} else if partLID, ok := node.AttrJID("participant_lid"); ok && hasParticipant && !participantJID.IsLID() {
+		_ = c.store.PutLIDMapping(ctx, partLID.ToNonAD().String(), participantJID.ToNonAD().String())
+	}
+	if recipPN, ok := node.AttrJID("recipient_pn"); ok && hasRecipient && recipientJID.IsLID() {
+		_ = c.store.PutLIDMapping(ctx, recipientJID.ToNonAD().String(), recipPN.ToNonAD().String())
+	} else if recipLID, ok := node.AttrJID("recipient_lid"); ok && hasRecipient && !recipientJID.IsLID() {
+		_ = c.store.PutLIDMapping(ctx, recipLID.ToNonAD().String(), recipientJID.ToNonAD().String())
+	}
 
 	myJID := c.Device().JID
-	isFromMe := !myJID.IsEmpty() && senderJID.ToNonAD().User == myJID.User && senderJID.ToNonAD().Server == myJID.Server
+	myLID := c.Device().LID
+	isFromMe := (!myJID.IsEmpty() && senderJID.ToNonAD().User == myJID.User && senderJID.ToNonAD().Server == myJID.Server) ||
+		(!myLID.IsEmpty() && senderJID.ToNonAD().User == myLID.User && senderJID.ToNonAD().Server == myLID.Server)
+	if isFromMe && hasRecipient && !chatJID.IsGroup() {
+		chatJID = recipientJID.ToNonAD()
+	}
 	category := node.AttrString("category")
 
 	var decrypted *wire.Message
+	hadEnc := false
+	var lastDecryptErr error
 	for _, enc := range node.ChildrenByTag("enc") {
 		encType := enc.AttrString("type")
 		ct := enc.BytesContent()
 		if len(ct) == 0 {
 			continue
 		}
+		hadEnc = true
 		pt, err := c.decryptEncChild(ctx, chatJID, senderJID, encType, ct)
 		if err != nil {
-			c.logger.Printf("decrypt <%s> id=%s from=%s failed: %v", encType, msgID, senderJID, err)
+			lastDecryptErr = err
+			c.logger.Printf("decrypt <%s> id=%s from=%s sender=%s failed: %v", encType, msgID, fromJID, senderJID, err)
 			continue
 		}
 		unpadded, err := signal.UnpadMessage(pt)
 		if err != nil {
+			lastDecryptErr = err
 			c.logger.Printf("unpad id=%s failed: %v", msgID, err)
 			continue
 		}
 		parsed, err := wire.UnmarshalMessage(unpadded)
 		if err != nil {
+			lastDecryptErr = err
 			c.logger.Printf("unmarshal e2e id=%s failed: %v", msgID, err)
 			continue
 		}
@@ -84,24 +108,20 @@ func (c *Client) decryptAndDispatchMessage(ctx context.Context, node *waBinary.N
 				gid = chatJID.String()
 			}
 			_ = c.storeSenderKeyDistribution(ctx, gid, senderJID.SignalAddress(), parsed.SenderKeyDistributionMessage.AxolotlSenderKeyDistributionMessage)
+			if encSender := c.encryptionIdentityFor(ctx, senderJID); encSender.SignalAddress() != senderJID.SignalAddress() {
+				_ = c.storeSenderKeyDistribution(ctx, gid, encSender.SignalAddress(), parsed.SenderKeyDistributionMessage.AxolotlSenderKeyDistributionMessage)
+			}
 		}
 		decrypted = &parsed
 	}
 
-	// Send durable ack back to server.
-	ackAttrs := waBinary.Attrs{
-		"id":    msgID,
-		"to":    fromJID,
-		"class": "message",
-	}
-	if hasParticipant {
-		ackAttrs["participant"] = participantJID
-	}
-	if err := c.sendNode(ctx, waBinary.Node{Tag: "ack", Attrs: ackAttrs}); err != nil {
-		c.logger.Printf("ack message id=%s failed: %v", msgID, err)
-	}
+	// Send durable ack back to server with JID-typed attrs so server pops from offline queue.
+	c.sendAck(ctx, node)
 
 	if decrypted == nil {
+		if hadEnc && lastDecryptErr != nil && msgID != "" {
+			c.sendIncomingRetryReceipt(ctx, node)
+		}
 		return
 	}
 
@@ -180,13 +200,72 @@ func (c *Client) decryptAndDispatchMessage(ctx context.Context, node *waBinary.N
 	}
 }
 
+func (c *Client) sendIncomingRetryReceipt(ctx context.Context, node *waBinary.Node) {
+	msgID := node.AttrString("id")
+	if msgID == "" {
+		return
+	}
+	retryCount := 1
+	if enc, ok := node.ChildByTag("enc"); ok {
+		if c := enc.AttrInt("count"); c > 0 {
+			retryCount = int(c) + 1
+		}
+	}
+	if retryCount >= 5 {
+		return
+	}
+	var regBytes [4]byte
+	binary.BigEndian.PutUint32(regBytes[:], c.Device().RegistrationID)
+
+	attrs := waBinary.Attrs{
+		"id":   msgID,
+		"type": "retry",
+	}
+	if from, ok := node.Attrs["from"]; ok {
+		attrs["to"] = from
+	}
+	if participant, ok := node.Attrs["participant"]; ok {
+		attrs["participant"] = participant
+	}
+	if recipient, ok := node.Attrs["recipient"]; ok {
+		attrs["recipient"] = recipient
+	}
+	if ts, ok := node.Attrs["t"]; ok {
+		attrs["t"] = ts
+	}
+
+	retryAttrs := waBinary.Attrs{
+		"count": retryCount,
+		"id":    msgID,
+		"v":     "1",
+	}
+	if ts, ok := node.Attrs["t"]; ok {
+		retryAttrs["t"] = ts
+	}
+
+	c.logger.Printf("sending retry receipt for undecrypted incoming msg id=%s count=%d", msgID, retryCount)
+	_ = c.sendNode(ctx, waBinary.Node{
+		Tag:   "receipt",
+		Attrs: attrs,
+		Content: []waBinary.Node{
+			{Tag: "retry", Attrs: retryAttrs},
+			{Tag: "registration", Content: regBytes[:]},
+		},
+	})
+}
+
 func (c *Client) decryptEncChild(ctx context.Context, chatJID, senderJID types.JID, encType string, ct []byte) ([]byte, error) {
-	addr := senderJID.SignalAddress()
+	encSender := c.encryptionIdentityFor(ctx, senderJID)
+	addr := encSender.SignalAddress()
+	altAddr := senderJID.SignalAddress()
 	switch encType {
 	case "pkmsg":
 		rawRec, err := c.store.GetSession(ctx, addr)
 		if err != nil {
 			return nil, err
+		}
+		if len(rawRec) == 0 && altAddr != addr {
+			rawRec, _ = c.store.GetSession(ctx, altAddr)
 		}
 		var rec *signal.SessionRecord
 		if len(rawRec) > 0 {
@@ -216,7 +295,12 @@ func (c *Client) decryptEncChild(ctx context.Context, chatJID, senderJID types.J
 		return pt, nil
 
 	case "msg":
-		rawRec, err := c.store.GetSession(ctx, addr)
+		useAddr := addr
+		rawRec, err := c.store.GetSession(ctx, useAddr)
+		if (err != nil || len(rawRec) == 0) && altAddr != addr {
+			useAddr = altAddr
+			rawRec, err = c.store.GetSession(ctx, useAddr)
+		}
 		if err != nil || len(rawRec) == 0 {
 			return nil, signal.ErrNoSession
 		}
@@ -229,12 +313,17 @@ func (c *Client) decryptEncChild(ctx context.Context, chatJID, senderJID types.J
 			return nil, err
 		}
 		if b, err := rec.Marshal(); err == nil {
-			_ = c.store.PutSession(ctx, addr, b)
+			_ = c.store.PutSession(ctx, useAddr, b)
 		}
 		return pt, nil
 
 	case "skmsg":
-		rawSK, err := c.store.GetSenderKey(ctx, chatJID.String(), addr)
+		useAddr := altAddr
+		rawSK, err := c.store.GetSenderKey(ctx, chatJID.String(), useAddr)
+		if (err != nil || len(rawSK) == 0) && addr != altAddr {
+			useAddr = addr
+			rawSK, err = c.store.GetSenderKey(ctx, chatJID.String(), useAddr)
+		}
 		if err != nil || len(rawSK) == 0 {
 			return nil, signal.ErrNoSenderKey
 		}
@@ -247,7 +336,7 @@ func (c *Client) decryptEncChild(ctx context.Context, chatJID, senderJID types.J
 			return nil, err
 		}
 		if b, err := skRec.Marshal(); err == nil {
-			_ = c.store.PutSenderKey(ctx, chatJID.String(), addr, b)
+			_ = c.store.PutSenderKey(ctx, chatJID.String(), useAddr, b)
 		}
 		return pt, nil
 

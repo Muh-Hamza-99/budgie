@@ -525,7 +525,43 @@ func (c *Client) handleIncomingIQ(ctx context.Context, node *waBinary.Node) {
 	}
 }
 
+func (c *Client) sendAck(ctx context.Context, node *waBinary.Node) {
+	if node == nil {
+		return
+	}
+	attrs := waBinary.Attrs{
+		"class": node.Tag,
+		"id":    node.Attrs["id"],
+	}
+	if from, ok := node.Attrs["from"]; ok {
+		attrs["to"] = from
+	}
+	if participant, ok := node.Attrs["participant"]; ok {
+		attrs["participant"] = participant
+	}
+	if recipient, ok := node.Attrs["recipient"]; ok {
+		attrs["recipient"] = recipient
+	}
+	if node.Tag != "message" {
+		if t, ok := node.Attrs["type"]; ok {
+			if ts, isStr := t.(string); !isStr || ts != "" {
+				attrs["type"] = t
+			}
+		}
+	}
+	if err := c.sendNode(ctx, waBinary.Node{Tag: "ack", Attrs: attrs}); err != nil {
+		c.logger.Printf("sendAck(%s id=%v) failed: %v", node.Tag, node.Attrs["id"], err)
+	}
+}
+
 func (c *Client) handleIBNode(ctx context.Context, node *waBinary.Node) {
+	if op, ok := node.ChildByTag("offline_preview"); ok {
+		c.logger.Printf("offline_preview count=%d msg=%d notif=%d receipt=%d appdata=%d",
+			op.AttrInt("count"), op.AttrInt("message"), op.AttrInt("notification"), op.AttrInt("receipt"), op.AttrInt("appdata"))
+	}
+	if off, ok := node.ChildByTag("offline"); ok {
+		c.logger.Printf("offline sync completed count=%d", off.AttrInt("count"))
+	}
 	if er, ok := node.ChildByTag("edge_routing"); ok {
 		if ri, ok := er.ChildByTag("routing_info"); ok {
 			if raw := ri.BytesContent(); len(raw) > 0 {
@@ -540,16 +576,8 @@ func (c *Client) handleIBNode(ctx context.Context, node *waBinary.Node) {
 }
 
 func (c *Client) handleNotificationNode(ctx context.Context, node *waBinary.Node) {
-	// Acknowledge notifications so server doesn't re-deliver them.
-	_ = c.sendNode(ctx, waBinary.Node{
-		Tag: "ack",
-		Attrs: waBinary.Attrs{
-			"id":    node.AttrString("id"),
-			"to":    node.AttrString("from"),
-			"class": "notification",
-			"type":  node.AttrString("type"),
-		},
-	})
+	// Acknowledge notifications with JID-typed attrs so server pops them from the offline queue.
+	c.sendAck(ctx, node)
 	if node.AttrString("type") == "encrypt" {
 		if cntNode, ok := node.ChildByTag("count"); ok && cntNode.AttrInt("value") < MinPreKeyCount {
 			go func() { _ = c.UploadPreKeys(ctx, c.preKeyBatchSize) }()
@@ -575,15 +603,7 @@ func (c *Client) handleChatStateNode(node *waBinary.Node) {
 }
 
 func (c *Client) handleIncomingReceiptNode(ctx context.Context, node *waBinary.Node) {
-	_ = c.sendNode(ctx, waBinary.Node{
-		Tag: "ack",
-		Attrs: waBinary.Attrs{
-			"id":    node.AttrString("id"),
-			"to":    node.AttrString("from"),
-			"class": "receipt",
-			"type":  node.AttrString("type"),
-		},
-	})
+	c.sendAck(ctx, node)
 	if node.AttrString("type") == "retry" {
 		go c.handleRetryReceipt(ctx, node)
 		return

@@ -512,3 +512,92 @@ func TestSendDirectGroupAndRetryWithDeviceIdentity(t *testing.T) {
 		t.Fatalf("retry node missing <enc count=1>: %+v", retryNode)
 	}
 }
+
+func TestSendAckPreservesJIDsAndIncomingDecryptFailureSendsRetry(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ack.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cli, err := New(ctx, Options{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent []waBinary.Node
+	cli.sendNodeHook = func(_ context.Context, n waBinary.Node) error {
+		sent = append(sent, n)
+		return nil
+	}
+
+	fromJID := types.NewJID("15550001", types.DefaultUserServer)
+	partJID := types.NewJID("15550002", types.DefaultUserServer)
+	grpJID := types.NewJID("120363999", types.GroupServer)
+
+	// 1. Delivery receipt (no "type" attr) must ack with JID-typed "to" and NO "type" attr.
+	cli.handleIncomingReceiptNode(ctx, &waBinary.Node{
+		Tag: "receipt",
+		Attrs: waBinary.Attrs{
+			"id":          "R-1",
+			"from":        grpJID,
+			"participant": partJID,
+		},
+	})
+	if len(sent) != 1 || sent[0].Tag != "ack" {
+		t.Fatalf("expected 1 ack node, got %+v", sent)
+	}
+	if _, ok := sent[0].Attrs["to"].(types.JID); !ok {
+		t.Fatalf("ack 'to' must be types.JID, got %T", sent[0].Attrs["to"])
+	}
+	if _, ok := sent[0].Attrs["participant"].(types.JID); !ok {
+		t.Fatalf("ack 'participant' must be types.JID, got %T", sent[0].Attrs["participant"])
+	}
+	if _, hasType := sent[0].Attrs["type"]; hasType {
+		t.Fatalf("delivery receipt ack must omit empty 'type', got %+v", sent[0].Attrs)
+	}
+
+	// 2. Notification ack must preserve JID-typed "to" and non-empty "type".
+	cli.handleNotificationNode(ctx, &waBinary.Node{
+		Tag: "notification",
+		Attrs: waBinary.Attrs{
+			"id":   "N-1",
+			"from": fromJID,
+			"type": "account_sync",
+		},
+	})
+	if len(sent) != 2 || sent[1].Tag != "ack" || sent[1].AttrString("type") != "account_sync" {
+		t.Fatalf("unexpected notification ack: %+v", sent)
+	}
+	if _, ok := sent[1].Attrs["to"].(types.JID); !ok {
+		t.Fatalf("notification ack 'to' must be types.JID, got %T", sent[1].Attrs["to"])
+	}
+
+	// 3. Undecrypted incoming group skmsg must send <ack> AND <receipt type="retry">.
+	cli.decryptAndDispatchMessage(ctx, &waBinary.Node{
+		Tag: "message",
+		Attrs: waBinary.Attrs{
+			"id":          "M-SK-1",
+			"from":        grpJID,
+			"participant": partJID,
+			"t":           "1700000999",
+		},
+		Content: []waBinary.Node{{
+			Tag:     "enc",
+			Attrs:   waBinary.Attrs{"v": "2", "type": "skmsg"},
+			Content: []byte{0x33, 0x01, 0x02, 0x03},
+		}},
+	})
+	if len(sent) != 4 {
+		t.Fatalf("expected ack + retry receipt (total 4), got %d: %+v", len(sent), sent)
+	}
+	if sent[2].Tag != "ack" || sent[3].Tag != "receipt" || sent[3].AttrString("type") != "retry" {
+		t.Fatalf("expected ack then retry receipt, got %+v", sent[2:])
+	}
+	if _, ok := sent[3].ChildByTag("retry"); !ok {
+		t.Fatalf("retry receipt missing <retry> child: %+v", sent[3])
+	}
+	if _, ok := sent[3].ChildByTag("registration"); !ok {
+		t.Fatalf("retry receipt missing <registration> child: %+v", sent[3])
+	}
+}
