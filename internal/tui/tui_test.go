@@ -218,7 +218,7 @@ func TestTUIAdaptiveLayoutNavigationDraftsMentionsAndOverlays(t *testing.T) {
 
 	// 6. Live typing indicator updates header cleanly.
 	m.Update(ipcEventMsg{evt: ipc.Event{Type: "typing", ChatJID: "15551111@s.whatsapp.net", State: "composing"}})
-	if !strings.Contains(m.View(), "(typing…)") {
+	if !strings.Contains(m.View(), "(typing...)") {
 		t.Fatal("expected typing indicator in header")
 	}
 }
@@ -314,12 +314,23 @@ func TestTUIExactGraphemeWidthWithZWJEmojiRTLAndHugeMessage(t *testing.T) {
 		t.Fatalf("line count = %d, want exact %d", len(lines), H)
 	}
 	for i, line := range lines {
-		plain := ansi.Strip(line)
-		// Strip BiDi isolate markers when checking visual width.
-		plain = strings.ReplaceAll(plain, bidiLRI, "")
-		plain = strings.ReplaceAll(plain, bidiPDI, "")
-		if gotW := uniseg.StringWidth(plain); gotW != W {
-			t.Fatalf("row %d visual grapheme width = %d, want %d: %q", i, gotW, W, plain)
+		wantPrefix := moveTo(i+1, 1) + ansiNoWrap
+		if !strings.HasPrefix(line, wantPrefix) {
+			t.Fatalf("row %d missing absolute row anchor %q", i, wantPrefix)
+		}
+		if !strings.HasSuffix(line, ansiReset+ansiWrap) {
+			t.Fatalf("row %d missing wrap restore suffix", i)
+		}
+		if gotW := ansi.StringWidth(line); gotW > W {
+			t.Fatalf("row %d ansi.StringWidth = %d > %d (would be truncated by Bubble Tea): %q", i, gotW, W, ansi.Strip(line))
+		}
+		plain := strings.ReplaceAll(strings.ReplaceAll(ansi.Strip(line), bidiLRI, ""), bidiPDI, "")
+		if gotW := uniseg.StringWidth(plain); gotW > W {
+			t.Fatalf("row %d uniseg.StringWidth = %d > %d: %q", i, gotW, W, plain)
+		}
+		// Verify Bubble Tea's standardRenderer ansi.Truncate never drops borders or sequences.
+		if truncated := ansi.Truncate(line, W, ""); truncated != line {
+			t.Fatalf("row %d was truncated by Bubble Tea standardRenderer!\norig=%q\ntrunc=%q", i, line, truncated)
 		}
 	}
 
