@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -296,6 +297,13 @@ func (s *Store) GetSenderKey(ctx context.Context, groupJID, senderID string) ([]
 	return rec, nil
 }
 
+func normalizeLIDPN(lid, pn string) (string, string) {
+	if strings.HasSuffix(lid, "@s.whatsapp.net") && strings.HasSuffix(pn, "@lid") {
+		return pn, lid
+	}
+	return lid, pn
+}
+
 // PutLIDMapping stores a canonical LID <-> Phone-Number JID mapping.
 func (s *Store) PutLIDMapping(ctx context.Context, lid, pn string) error {
 	if err := s.requireWriter(); err != nil {
@@ -304,6 +312,7 @@ func (s *Store) PutLIDMapping(ctx context.Context, lid, pn string) error {
 	if lid == "" || pn == "" {
 		return nil
 	}
+	lid, pn = normalizeLIDPN(lid, pn)
 	_, err := s.wdb.ExecContext(ctx,
 		`INSERT INTO wa_lid_map (lid, pn) VALUES (?, ?)
 		 ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn`,
@@ -347,6 +356,7 @@ func (s *Store) preloadLIDMap(ctx context.Context) error {
 		if err := rows.Scan(&lid, &pn); err != nil {
 			return err
 		}
+		lid, pn = normalizeLIDPN(lid, pn)
 		s.lidToPN[lid] = pn
 		s.pnToLID[pn] = lid
 	}

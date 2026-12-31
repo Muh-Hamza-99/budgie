@@ -104,8 +104,18 @@ type Client struct {
 	runCancel context.CancelFunc
 	runDone   chan struct{}
 
-	// Optional hooks for Step 7 messaging/media modules.
+	recentMu   sync.RWMutex
+	recentMsgs map[string]cachedSentMsg
+
+	// Optional hooks for testing.
 	onMessageNode func(context.Context, *waBinary.Node)
+	sendNodeHook  func(context.Context, waBinary.Node) error
+	sendIQHook    func(context.Context, waBinary.Node) (*waBinary.Node, error)
+}
+
+type cachedSentMsg struct {
+	chatJID types.JID
+	msg     *wire.Message
 }
 
 // New creates a Client backed by st, loading or generating the local Device identity.
@@ -154,6 +164,7 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 		preKeyBatchSize:   pkBatch,
 		logger:            logger,
 		nowFn:             nowFn,
+		recentMsgs:        make(map[string]cachedSentMsg, 64),
 	}, nil
 }
 
@@ -573,6 +584,10 @@ func (c *Client) handleIncomingReceiptNode(ctx context.Context, node *waBinary.N
 			"type":  node.AttrString("type"),
 		},
 	})
+	if node.AttrString("type") == "retry" {
+		go c.handleRetryReceipt(ctx, node)
+		return
+	}
 	chatJID, _ := node.AttrJID("from")
 	senderJID, ok := node.AttrJID("participant")
 	if !ok {
@@ -611,6 +626,9 @@ func (c *Client) handleIncomingMessageNode(ctx context.Context, node *waBinary.N
 }
 
 func (c *Client) sendNode(ctx context.Context, n waBinary.Node) error {
+	if c.sendNodeHook != nil {
+		return c.sendNodeHook(ctx, n)
+	}
 	c.mu.RLock()
 	conn := c.conn
 	c.mu.RUnlock()
@@ -621,6 +639,9 @@ func (c *Client) sendNode(ctx context.Context, n waBinary.Node) error {
 }
 
 func (c *Client) sendIQ(ctx context.Context, n waBinary.Node) (*waBinary.Node, error) {
+	if c.sendIQHook != nil {
+		return c.sendIQHook(ctx, n)
+	}
 	c.mu.RLock()
 	conn := c.conn
 	c.mu.RUnlock()

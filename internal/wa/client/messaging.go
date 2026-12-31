@@ -350,7 +350,7 @@ func (c *Client) QueryDevices(ctx context.Context, users []types.JID) ([]types.J
 	return all, nil
 }
 
-// ComputeParticipantHash calculates WhatsApp's "2:<base64(sha256[:6])>" phash over sorted device JIDs.
+// ComputeParticipantHash calculates WhatsApp's "2:<base64url/raw(sha256[:6])>" phash over sorted device JIDs.
 func ComputeParticipantHash(devices []types.JID) string {
 	strs := make([]string, len(devices))
 	for i, d := range devices {
@@ -362,7 +362,68 @@ func ComputeParticipantHash(devices []types.JID) string {
 		h.Write([]byte(s))
 	}
 	sum := h.Sum(nil)
-	return "2:" + base64.StdEncoding.EncodeToString(sum[:6])
+	return "2:" + base64.RawStdEncoding.EncodeToString(sum[:6])
+}
+
+func (c *Client) makeDeviceIdentityNode() waBinary.Node {
+	d := c.Device()
+	raw := (&wire.ADVSignedDeviceIdentity{
+		Details:             d.ADVDetails,
+		AccountSignatureKey: d.ADVAccountSigKey,
+		AccountSignature:    d.ADVAccountSig,
+		DeviceSignature:     d.ADVDeviceSig,
+	}).Marshal()
+	return waBinary.Node{
+		Tag:     "device-identity",
+		Content: raw,
+	}
+}
+
+// encryptionIdentityFor resolves a PN device JID to its canonical LID device JID when a
+// LID mapping exists, matching WhatsApp multi-device Signal session addressing.
+func (c *Client) encryptionIdentityFor(ctx context.Context, dev types.JID) types.JID {
+	if dev.Server == types.DefaultUserServer {
+		if lidStr, ok := c.store.ResolveLIDFromPN(dev.ToNonAD().String()); ok {
+			if lidJID, err := types.ParseJID(lidStr); err == nil && !lidJID.IsEmpty() {
+				lidJID.Device = dev.Device
+				// Migrate any pre-existing PN session to LID if LID session doesn't exist yet.
+				if existingLID, _ := c.store.GetSession(ctx, lidJID.SignalAddress()); len(existingLID) == 0 {
+					if existingPN, _ := c.store.GetSession(ctx, dev.SignalAddress()); len(existingPN) > 0 {
+						_ = c.store.PutSession(ctx, lidJID.SignalAddress(), existingPN)
+					}
+				}
+				return lidJID
+			}
+		}
+	}
+	return dev
+}
+
+func (c *Client) cacheRecentMessage(id string, chatJID types.JID, msg *wire.Message) {
+	c.recentMu.Lock()
+	if len(c.recentMsgs) >= 256 {
+		clear(c.recentMsgs)
+	}
+	c.recentMsgs[id] = cachedSentMsg{chatJID: chatJID, msg: msg}
+	c.recentMu.Unlock()
+}
+
+func stanzaTypeForMessage(msg *wire.Message) string {
+	if msg == nil {
+		return "text"
+	}
+	u := msg.Unwrap()
+	if u == nil {
+		return "text"
+	}
+	switch {
+	case u.ReactionMessage != nil:
+		return "reaction"
+	case u.ImageMessage != nil || u.VideoMessage != nil || u.AudioMessage != nil || u.DocumentMessage != nil:
+		return "media"
+	default:
+		return "text"
+	}
 }
 
 // SendMessage encrypts and transmits msg to chatJID (1:1 or group) and returns the message ID.
@@ -370,57 +431,191 @@ func (c *Client) SendMessage(ctx context.Context, chatJID types.JID, msg *wire.M
 	if msgID == "" {
 		msgID = GenerateMessageID()
 	}
+	c.cacheRecentMessage(msgID, chatJID.ToNonAD(), msg)
 	if chatJID.IsGroup() {
 		return c.sendGroupMessage(ctx, chatJID, msg, msgID)
 	}
 	return c.sendDirectMessage(ctx, chatJID, msg, msgID)
 }
 
+// FetchUserLID queries WhatsApp usync for a PN user's LID (and caches its devices/LID mapping).
+func (c *Client) FetchUserLID(ctx context.Context, pnJID types.JID) (types.JID, error) {
+	pn := pnJID.ToNonAD()
+	if lidStr, ok := c.store.ResolveLIDFromPN(pn.String()); ok {
+		if j, err := types.ParseJID(lidStr); err == nil && !j.IsEmpty() {
+			return j, nil
+		}
+	}
+	resp, err := c.sendIQ(ctx, waBinary.Node{
+		Tag:   "iq",
+		Attrs: waBinary.Attrs{"xmlns": "usync", "type": "get", "to": types.ServerJID},
+		Content: []waBinary.Node{{
+			Tag:   "usync",
+			Attrs: waBinary.Attrs{"sid": GenerateMessageID(), "mode": "full", "last": "true", "index": "0", "context": "background"},
+			Content: []waBinary.Node{
+				{Tag: "query", Content: []waBinary.Node{
+					{Tag: "devices", Attrs: waBinary.Attrs{"version": "2"}},
+					{Tag: "lid"},
+				}},
+				{Tag: "list", Content: []waBinary.Node{{Tag: "user", Attrs: waBinary.Attrs{"jid": pn}}}},
+			},
+		}},
+	})
+	if err != nil {
+		return types.JID{}, err
+	}
+	usyncNode, ok := resp.ChildByTag("usync")
+	if !ok {
+		return types.JID{}, nil
+	}
+	listNode, ok := usyncNode.ChildByTag("list")
+	if !ok {
+		return types.JID{}, nil
+	}
+	for _, un := range listNode.ChildrenByTag("user") {
+		baseJID, ok := un.AttrJID("jid")
+		if !ok {
+			continue
+		}
+		if lidNode, ok := un.ChildByTag("lid"); ok {
+			if lidJID, ok := lidNode.AttrJID("val"); ok && !lidJID.IsEmpty() {
+				_ = c.store.PutLIDMapping(ctx, lidJID.ToNonAD().String(), baseJID.ToNonAD().String())
+				return lidJID.ToNonAD(), nil
+			}
+		}
+	}
+	return types.JID{}, nil
+}
+
+// FetchGroupParticipants queries WhatsApp (w:g2) for a group's live participant list and
+// addressing mode, persists participants and LID<->PN mappings, and returns member JIDs.
+func (c *Client) FetchGroupParticipants(ctx context.Context, groupJID types.JID) ([]types.JID, string, error) {
+	resp, err := c.sendIQ(ctx, waBinary.Node{
+		Tag:   "iq",
+		Attrs: waBinary.Attrs{"xmlns": "w:g2", "type": "get", "to": groupJID.ToNonAD()},
+		Content: []waBinary.Node{{
+			Tag:   "query",
+			Attrs: waBinary.Attrs{"request": "interactive"},
+		}},
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	groupNode, ok := resp.ChildByTag("group")
+	if !ok {
+		return nil, "", fmt.Errorf("group info response missing <group>")
+	}
+	addressingMode := groupNode.AttrString("addressing_mode")
+	var members []types.JID
+	var dbParts []store.GroupParticipant
+	for _, p := range groupNode.ChildrenByTag("participant") {
+		pj, ok := p.AttrJID("jid")
+		if !ok || pj.IsEmpty() {
+			continue
+		}
+		pj = pj.ToNonAD()
+		if pj.IsLID() {
+			if pn, ok := p.AttrJID("phone_number"); ok && !pn.IsEmpty() {
+				_ = c.store.PutLIDMapping(ctx, pj.String(), pn.ToNonAD().String())
+			}
+		} else if pj.Server == types.DefaultUserServer {
+			if lid, ok := p.AttrJID("lid"); ok && !lid.IsEmpty() {
+				_ = c.store.PutLIDMapping(ctx, lid.ToNonAD().String(), pj.String())
+			}
+		}
+		role := p.AttrString("type")
+		if role == "" {
+			role = "member"
+		}
+		members = append(members, pj)
+		dbParts = append(dbParts, store.GroupParticipant{
+			GroupJID:       groupJID.ToNonAD().String(),
+			ParticipantJID: pj.String(),
+			Role:           role,
+		})
+	}
+	if len(dbParts) > 0 {
+		_ = c.store.ReplaceGroupParticipants(ctx, groupJID.ToNonAD().String(), dbParts)
+	}
+	c.logger.Printf("FetchGroupParticipants group=%s count=%d addressing_mode=%q", groupJID.ToNonAD(), len(members), addressingMode)
+	return members, addressingMode, nil
+}
+
 func (c *Client) sendDirectMessage(ctx context.Context, toJID types.JID, msg *wire.Message, msgID string) (string, error) {
 	myJID := c.Device().JID
-	targets := []types.JID{toJID.ToNonAD()}
-	if !myJID.IsEmpty() && myJID.User != toJID.User {
-		targets = append(targets, myJID.ToNonAD())
+	myLID := c.Device().LID
+
+	wireTo := toJID.ToNonAD()
+	ownID := myJID.ToNonAD()
+	var peerRecipientPN types.JID
+
+	if wireTo.IsLID() {
+		if !myLID.IsEmpty() {
+			ownID = myLID.ToNonAD()
+		}
+		if pnStr, ok := c.store.ResolvePNFromLID(wireTo.String()); ok {
+			if pn, err := types.ParseJID(pnStr); err == nil {
+				peerRecipientPN = pn.ToNonAD()
+			}
+		}
+	} else if wireTo.Server == types.DefaultUserServer && !myLID.IsEmpty() {
+		toLID, err := c.FetchUserLID(ctx, wireTo)
+		if err == nil && !toLID.IsEmpty() {
+			peerRecipientPN = wireTo
+			wireTo = toLID.ToNonAD()
+			ownID = myLID.ToNonAD()
+		}
+	}
+
+	targets := []types.JID{wireTo}
+	if !ownID.IsEmpty() && (ownID.User != wireTo.User || ownID.Server != wireTo.Server) {
+		targets = append(targets, ownID)
 	}
 	devices, err := c.QueryDevices(ctx, targets)
 	if err != nil {
+		c.logger.Printf("QueryDevices(%v) failed: %v", targets, err)
 		return "", err
 	}
-	// Filter out our own exact device ID.
+	// Filter out our own exact companion device ID.
 	var filtered []types.JID
 	for _, d := range devices {
-		if d.User == myJID.User && d.Device == myJID.Device {
+		if (!myJID.IsEmpty() && d.User == myJID.User && d.Device == myJID.Device) ||
+			(!myLID.IsEmpty() && d.User == myLID.User && d.Device == myLID.Device) {
 			continue
 		}
 		filtered = append(filtered, d)
 	}
 	if len(filtered) == 0 {
-		filtered = []types.JID{toJID.ToNonAD()}
+		filtered = []types.JID{wireTo}
 	}
 
 	if err := c.ensureSessions(ctx, filtered); err != nil {
+		c.logger.Printf("ensureSessions failed: %v", err)
 		return "", err
 	}
 
-	phash := ComputeParticipantHash(filtered)
 	peerBytes := signal.PadMessage(msg.Marshal())
 	ownBytes := signal.PadMessage((&wire.Message{
 		DeviceSentMessage: &wire.DeviceSentMessage{
-			DestinationJID: toJID.ToNonAD().String(),
+			DestinationJID: wireTo.String(),
 			Message:        msg,
-			Phash:          phash,
 		},
 	}).Marshal())
 
 	var toNodes []waBinary.Node
+	includeIdentity := false
 	for _, dev := range filtered {
 		payload := peerBytes
-		if !myJID.IsEmpty() && dev.User == myJID.User {
+		if (!myJID.IsEmpty() && dev.User == myJID.User) || (!myLID.IsEmpty() && dev.User == myLID.User) {
 			payload = ownBytes
 		}
 		encType, ct, err := c.encryptForDevice(ctx, dev, payload)
 		if err != nil {
+			c.logger.Printf("encryptForDevice(%s) failed: %v", dev, err)
 			continue
+		}
+		if encType == "pkmsg" {
+			includeIdentity = true
 		}
 		toNodes = append(toNodes, waBinary.Node{
 			Tag:   "to",
@@ -436,28 +631,83 @@ func (c *Client) sendDirectMessage(ctx context.Context, toJID types.JID, msg *wi
 		return "", errors.New("send message: failed to encrypt for any recipient device")
 	}
 
+	children := []waBinary.Node{{
+		Tag:     "participants",
+		Content: toNodes,
+	}}
+	if includeIdentity {
+		children = append(children, c.makeDeviceIdentityNode())
+	}
+
+	attrs := waBinary.Attrs{
+		"id":   msgID,
+		"to":   wireTo,
+		"type": stanzaTypeForMessage(msg),
+	}
+	if !peerRecipientPN.IsEmpty() {
+		attrs["peer_recipient_pn"] = peerRecipientPN
+	}
+
+	c.logger.Printf("sendDirectMessage id=%s to=%s pn=%s devices=%d include_identity=%v", msgID, wireTo, peerRecipientPN, len(toNodes), includeIdentity)
 	err = c.sendNode(ctx, waBinary.Node{
-		Tag: "message",
-		Attrs: waBinary.Attrs{
-			"id":    msgID,
-			"to":    toJID.ToNonAD(),
-			"type":  "text",
-			"phash": phash,
-		},
-		Content: []waBinary.Node{{
-			Tag:     "participants",
-			Content: toNodes,
-		}},
+		Tag:     "message",
+		Attrs:   attrs,
+		Content: children,
 	})
 	return msgID, err
 }
 
 func (c *Client) sendGroupMessage(ctx context.Context, groupJID types.JID, msg *wire.Message, msgID string) (string, error) {
 	myJID := c.Device().JID
-	myAddr := myJID.SignalAddress()
+	myLID := c.Device().LID
+	mySenderAddr := myJID.SignalAddress()
+	if !myLID.IsEmpty() {
+		mySenderAddr = myLID.SignalAddress()
+	}
+
+	// Load cached participants or fetch live from WhatsApp (w:g2) when empty.
+	var memberJIDs []types.JID
+	var addressingMode string
+	cachedParts, _ := c.store.ListGroupParticipants(ctx, groupJID.String())
+	if len(cachedParts) == 0 {
+		fetched, mode, ferr := c.FetchGroupParticipants(ctx, groupJID)
+		if ferr != nil {
+			c.logger.Printf("FetchGroupParticipants(%s) failed: %v", groupJID, ferr)
+		} else {
+			memberJIDs = fetched
+			addressingMode = mode
+		}
+	} else {
+		for _, p := range cachedParts {
+			if pj, err := types.ParseJID(p.ParticipantJID); err == nil {
+				memberJIDs = append(memberJIDs, pj)
+				if pj.IsLID() {
+					addressingMode = "lid"
+				}
+			}
+		}
+	}
+
+	// Always ensure our own user JID is included so our primary phone receives the SKDM.
+	ownTarget := myJID.ToNonAD()
+	if addressingMode == "lid" && !myLID.IsEmpty() {
+		ownTarget = myLID.ToNonAD()
+	}
+	if !ownTarget.IsEmpty() {
+		hasOwn := false
+		for _, m := range memberJIDs {
+			if (m.User == myJID.User && !myJID.IsEmpty()) || (m.User == myLID.User && !myLID.IsEmpty()) {
+				hasOwn = true
+				break
+			}
+		}
+		if !hasOwn {
+			memberJIDs = append(memberJIDs, ownTarget)
+		}
+	}
 
 	// Load or create our local SenderKey for this group.
-	rawSK, _ := c.store.GetSenderKey(ctx, groupJID.String(), myAddr)
+	rawSK, _ := c.store.GetSenderKey(ctx, groupJID.String(), mySenderAddr)
 	var skRec *signal.SenderKeyRecord
 	var skDist *signal.SenderKeyDistributionMessage
 	var err error
@@ -480,21 +730,22 @@ func (c *Client) sendGroupMessage(ctx context.Context, groupJID types.JID, msg *
 		return "", err
 	}
 	if b, err := skRec.Marshal(); err == nil {
-		_ = c.store.PutSenderKey(ctx, groupJID.String(), myAddr, b)
+		_ = c.store.PutSenderKey(ctx, groupJID.String(), mySenderAddr, b)
 	}
 
-	// Distribute SenderKey to known group participants when available.
+	// Distribute SenderKey to all group participant devices.
 	var children []waBinary.Node
-	participants, _ := c.store.ListGroupParticipants(ctx, groupJID.String())
-	if len(participants) > 0 && skDist != nil {
-		memberJIDs := make([]types.JID, 0, len(participants))
-		for _, p := range participants {
-			if pj, err := types.ParseJID(p.ParticipantJID); err == nil {
-				memberJIDs = append(memberJIDs, pj)
+	var allDevices []types.JID
+	includeIdentity := false
+	if len(memberJIDs) > 0 && skDist != nil {
+		devs, derr := c.QueryDevices(ctx, memberJIDs)
+		if derr != nil {
+			c.logger.Printf("sendGroupMessage QueryDevices(%s) failed: %v", groupJID, derr)
+		} else if len(devs) > 0 {
+			allDevices = devs
+			if serr := c.ensureSessions(ctx, devs); serr != nil {
+				c.logger.Printf("sendGroupMessage ensureSessions(%s) failed: %v", groupJID, serr)
 			}
-		}
-		if devs, err := c.QueryDevices(ctx, memberJIDs); err == nil && len(devs) > 0 {
-			_ = c.ensureSessions(ctx, devs)
 			skdmPayload := signal.PadMessage((&wire.Message{
 				SenderKeyDistributionMessage: &wire.SenderKeyDistributionMessage{
 					GroupID:                             groupJID.String(),
@@ -503,12 +754,17 @@ func (c *Client) sendGroupMessage(ctx context.Context, groupJID types.JID, msg *
 			}).Marshal())
 			var toNodes []waBinary.Node
 			for _, d := range devs {
-				if d.User == myJID.User && d.Device == myJID.Device {
+				if (!myJID.IsEmpty() && d.User == myJID.User && d.Device == myJID.Device) ||
+					(!myLID.IsEmpty() && d.User == myLID.User && d.Device == myLID.Device) {
 					continue
 				}
 				encType, ct, err := c.encryptForDevice(ctx, d, skdmPayload)
 				if err != nil {
+					c.logger.Printf("sendGroupMessage SKDM encrypt(%s) failed: %v", d, err)
 					continue
+				}
+				if encType == "pkmsg" {
+					includeIdentity = true
 				}
 				toNodes = append(toNodes, waBinary.Node{
 					Tag:   "to",
@@ -526,24 +782,145 @@ func (c *Client) sendGroupMessage(ctx context.Context, groupJID types.JID, msg *
 		}
 	}
 
+	if includeIdentity {
+		children = append(children, c.makeDeviceIdentityNode())
+	}
 	children = append(children, waBinary.Node{
 		Tag:     "enc",
 		Attrs:   waBinary.Attrs{"v": "2", "type": "skmsg"},
 		Content: skCT,
 	})
 
+	attrs := waBinary.Attrs{
+		"id":   msgID,
+		"to":   groupJID.ToNonAD(),
+		"type": stanzaTypeForMessage(msg),
+	}
+	if addressingMode != "" {
+		attrs["addressing_mode"] = addressingMode
+	}
+	if len(allDevices) > 0 {
+		attrs["phash"] = ComputeParticipantHash(allDevices)
+	}
+
+	c.logger.Printf("sendGroupMessage id=%s to=%s members=%d devices=%d include_identity=%v mode=%q", msgID, groupJID.ToNonAD(), len(memberJIDs), len(allDevices), includeIdentity, addressingMode)
 	err = c.sendNode(ctx, waBinary.Node{
 		Tag:     "message",
-		Attrs:   waBinary.Attrs{"id": msgID, "to": groupJID.ToNonAD(), "type": "text"},
+		Attrs:   attrs,
 		Content: children,
 	})
 	return msgID, err
 }
 
+func (c *Client) handleRetryReceipt(ctx context.Context, node *waBinary.Node) {
+	msgID := node.AttrString("id")
+	fromJID, _ := node.AttrJID("from")
+	partJID, hasPart := node.AttrJID("participant")
+	recipJID, hasRecip := node.AttrJID("recipient")
+	retryDev := fromJID
+	if hasPart {
+		retryDev = partJID
+	}
+	retryNode, _ := node.ChildByTag("retry")
+	retryCount := retryNode.AttrString("count")
+	if retryCount == "" {
+		retryCount = "1"
+	}
+
+	c.logger.Printf("handling retry receipt id=%s from=%s retry_dev=%s count=%s", msgID, fromJID, retryDev, retryCount)
+
+	c.recentMu.RLock()
+	cached, ok := c.recentMsgs[msgID]
+	c.recentMu.RUnlock()
+	if !ok || cached.msg == nil {
+		c.logger.Printf("retry receipt id=%s not in recent message cache", msgID)
+		return
+	}
+
+	// If the retry receipt includes a fresh PreKey bundle (keys + registration), re-initialize session.
+	encDev := c.encryptionIdentityFor(ctx, retryDev)
+	if bundle, err := parsePreKeyBundleNode(*node); err == nil {
+		if rec, err := signal.InitSessionFromBundle(c.LocalSignalIdentity(), bundle); err == nil {
+			if b, err := rec.Marshal(); err == nil {
+				_ = c.store.PutSession(ctx, encDev.SignalAddress(), b)
+			}
+		}
+	} else {
+		// Force a fresh session via FetchPreKeys if no inline bundle was attached.
+		_ = c.store.DeleteSession(ctx, encDev.SignalAddress())
+		_ = c.ensureSessions(ctx, []types.JID{retryDev})
+	}
+
+	myJID := c.Device().JID
+	myLID := c.Device().LID
+	msgCopy := *cached.msg
+	var payload []byte
+	if cached.chatJID.IsGroup() {
+		mySenderAddr := myJID.SignalAddress()
+		if !myLID.IsEmpty() {
+			mySenderAddr = myLID.SignalAddress()
+		}
+		if rawSK, err := c.store.GetSenderKey(ctx, cached.chatJID.String(), mySenderAddr); err == nil && len(rawSK) > 0 {
+			if skRec, err := signal.UnmarshalSenderKeyRecord(rawSK); err == nil {
+				if skDist, err := skRec.CurrentDistribution(); err == nil {
+					msgCopy.SenderKeyDistributionMessage = &wire.SenderKeyDistributionMessage{
+						GroupID:                             cached.chatJID.String(),
+						AxolotlSenderKeyDistributionMessage: skDist.Marshal(),
+					}
+				}
+			}
+		}
+		payload = signal.PadMessage(msgCopy.Marshal())
+	} else if (!myJID.IsEmpty() && retryDev.User == myJID.User) || (!myLID.IsEmpty() && retryDev.User == myLID.User) {
+		payload = signal.PadMessage((&wire.Message{
+			DeviceSentMessage: &wire.DeviceSentMessage{
+				DestinationJID: cached.chatJID.String(),
+				Message:        &msgCopy,
+			},
+		}).Marshal())
+	} else {
+		payload = signal.PadMessage(msgCopy.Marshal())
+	}
+
+	encType, ct, err := c.encryptForDevice(ctx, retryDev, payload)
+	if err != nil {
+		c.logger.Printf("retry re-encrypt id=%s dev=%s failed: %v", msgID, retryDev, err)
+		return
+	}
+	content := []waBinary.Node{{
+		Tag:     "enc",
+		Attrs:   waBinary.Attrs{"v": "2", "type": encType, "count": retryCount},
+		Content: ct,
+	}}
+	if encType == "pkmsg" {
+		content = append(content, c.makeDeviceIdentityNode())
+	}
+	attrs := waBinary.Attrs{
+		"id":   msgID,
+		"to":   fromJID,
+		"type": stanzaTypeForMessage(cached.msg),
+	}
+	if !cached.chatJID.IsGroup() {
+		attrs["device_fanout"] = "false"
+	}
+	if hasPart {
+		attrs["participant"] = partJID
+	}
+	if hasRecip {
+		attrs["recipient"] = recipJID
+	}
+	if err := c.sendNode(ctx, waBinary.Node{Tag: "message", Attrs: attrs, Content: content}); err != nil {
+		c.logger.Printf("retry resend id=%s failed: %v", msgID, err)
+	} else {
+		c.logger.Printf("retry resent id=%s to=%s type=%s count=%s", msgID, retryDev, encType, retryCount)
+	}
+}
+
 func (c *Client) ensureSessions(ctx context.Context, devices []types.JID) error {
 	var missing []types.JID
 	for _, d := range devices {
-		raw, err := c.store.GetSession(ctx, d.SignalAddress())
+		encDev := c.encryptionIdentityFor(ctx, d)
+		raw, err := c.store.GetSession(ctx, encDev.SignalAddress())
 		if err != nil || len(raw) == 0 {
 			missing = append(missing, d)
 		}
@@ -559,17 +936,20 @@ func (c *Client) ensureSessions(ctx context.Context, devices []types.JID) error 
 	for jid, bundle := range bundles {
 		rec, err := signal.InitSessionFromBundle(local, bundle)
 		if err != nil {
+			c.logger.Printf("InitSessionFromBundle(%s) failed: %v", jid, err)
 			continue
 		}
+		encDev := c.encryptionIdentityFor(ctx, jid)
 		if b, err := rec.Marshal(); err == nil {
-			_ = c.store.PutSession(ctx, jid.SignalAddress(), b)
+			_ = c.store.PutSession(ctx, encDev.SignalAddress(), b)
 		}
 	}
 	return nil
 }
 
 func (c *Client) encryptForDevice(ctx context.Context, dev types.JID, plaintext []byte) (string, []byte, error) {
-	raw, err := c.store.GetSession(ctx, dev.SignalAddress())
+	encDev := c.encryptionIdentityFor(ctx, dev)
+	raw, err := c.store.GetSession(ctx, encDev.SignalAddress())
 	if err != nil || len(raw) == 0 {
 		return "", nil, signal.ErrNoSession
 	}
@@ -582,7 +962,7 @@ func (c *Client) encryptForDevice(ctx context.Context, dev types.JID, plaintext 
 		return "", nil, err
 	}
 	if b, err := rec.Marshal(); err == nil {
-		_ = c.store.PutSession(ctx, dev.SignalAddress(), b)
+		_ = c.store.PutSession(ctx, encDev.SignalAddress(), b)
 	}
 	return encType, ct, nil
 }

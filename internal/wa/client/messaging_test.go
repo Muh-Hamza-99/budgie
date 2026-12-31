@@ -160,8 +160,8 @@ func TestHistorySyncDecodeAndBatchIngest(t *testing.T) {
 	conv = wire.AppendUint32(conv, 24, 1) // pinned
 
 	var lidMap []byte
-	lidMap = wire.AppendString(lidMap, 1, "777888")
-	lidMap = wire.AppendString(lidMap, 2, "1555123")
+	lidMap = wire.AppendString(lidMap, 1, "1555123") // field 1 = pnJID
+	lidMap = wire.AppendString(lidMap, 2, "777888")  // field 2 = lidJID
 
 	var hsRaw []byte
 	hsRaw = wire.AppendUint32(hsRaw, 1, 0) // INITIAL_BOOTSTRAP
@@ -263,5 +263,252 @@ func TestStreamingMediaUploadAndDownloadHTTP(t *testing.T) {
 	got, err := os.ReadFile(dstPath)
 	if err != nil || !bytes.Equal(got, orig) {
 		t.Fatalf("downloaded file mismatch (err=%v, len=%d)", err, len(got))
+	}
+}
+
+func makeTestPreKeyUserNode(jid types.JID, dev *Device, wrapKeys bool) waBinary.Node {
+	reg := []byte{
+		byte(dev.RegistrationID >> 24),
+		byte(dev.RegistrationID >> 16),
+		byte(dev.RegistrationID >> 8),
+		byte(dev.RegistrationID),
+	}
+	keyChildren := []waBinary.Node{
+		{Tag: "identity", Content: dev.IdentityKey.Pub[:]},
+		{Tag: "skey", Content: []waBinary.Node{
+			{Tag: "id", Content: uint24Bytes(dev.SignedPreKeyID)},
+			{Tag: "value", Content: dev.SignedPreKey.Pub[:]},
+			{Tag: "signature", Content: dev.SignedPreKeySig[:]},
+		}},
+	}
+	children := []waBinary.Node{{Tag: "registration", Content: reg}}
+	if wrapKeys {
+		children = append(children, waBinary.Node{Tag: "keys", Content: keyChildren})
+	} else {
+		children = append(children, keyChildren...)
+	}
+	return waBinary.Node{
+		Tag:     "user",
+		Attrs:   waBinary.Attrs{"jid": jid},
+		Content: children,
+	}
+}
+
+func TestParsePreKeyBundleKeysWrapperAndError(t *testing.T) {
+	dev, err := NewFreshDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := makeTestPreKeyUserNode(types.NewJID("15550001", types.DefaultUserServer), dev, true)
+	b, err := parsePreKeyBundleNode(u)
+	if err != nil {
+		t.Fatalf("parsePreKeyBundleNode(<keys>): %v", err)
+	}
+	if b.RegistrationID != dev.RegistrationID || b.IdentityKey != dev.IdentityKey.Pub {
+		t.Fatalf("unexpected bundle: %+v", b)
+	}
+
+	errNode := waBinary.Node{Tag: "user", Content: []waBinary.Node{{Tag: "error", Attrs: waBinary.Attrs{"code": "404"}}}}
+	if _, err := parsePreKeyBundleNode(errNode); err == nil {
+		t.Fatal("expected error for <error> child")
+	}
+}
+
+func TestSendDirectGroupAndRetryWithDeviceIdentity(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "send.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Verify swapped LID/PN normalization.
+	if err := st.PutLIDMapping(ctx, "1555999@s.whatsapp.net", "999888@lid"); err != nil {
+		t.Fatal(err)
+	}
+	if lid, ok := st.ResolveLIDFromPN("1555999@s.whatsapp.net"); !ok || lid != "999888@lid" {
+		t.Fatalf("expected normalized LID mapping, got %q %v", lid, ok)
+	}
+
+	cli, err := New(ctx, Options{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.device.JID = types.NewADJID("15550001", types.WhatsAppDomain, 18)
+	cli.device.LID = types.NewADJID("111222", types.LIDDomain, 18)
+	cli.device.ADVDetails = []byte("adv-details")
+	cli.device.ADVAccountSigKey = bytes.Repeat([]byte{0x11}, 32)
+	cli.device.ADVAccountSig = bytes.Repeat([]byte{0x22}, 64)
+	cli.device.ADVDeviceSig = bytes.Repeat([]byte{0x33}, 64)
+
+	peerDev, err := NewFreshDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownPhoneDev, err := NewFreshDevice()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerPN := types.NewJID("1555999", types.DefaultUserServer)
+	peerLID := types.NewJID("999888", types.HiddenUserServer)
+	ownLID := types.NewJID("111222", types.HiddenUserServer)
+	groupJID := types.NewJID("12036312345", types.GroupServer)
+
+	var sentNodes []waBinary.Node
+	cli.sendNodeHook = func(_ context.Context, n waBinary.Node) error {
+		sentNodes = append(sentNodes, n)
+		return nil
+	}
+	cli.sendIQHook = func(_ context.Context, n waBinary.Node) (*waBinary.Node, error) {
+		switch n.AttrString("xmlns") {
+		case "usync":
+			usyncNode, _ := n.ChildByTag("usync")
+			listNode, _ := usyncNode.ChildByTag("list")
+			var respUsers []waBinary.Node
+			for _, u := range listNode.ChildrenByTag("user") {
+				j, _ := u.AttrJID("jid")
+				devs := []waBinary.Node{{Tag: "device", Attrs: waBinary.Attrs{"id": "0"}}}
+				if j.User == ownLID.User {
+					devs = append(devs, waBinary.Node{Tag: "device", Attrs: waBinary.Attrs{"id": "18"}})
+				}
+				respUsers = append(respUsers, waBinary.Node{
+					Tag:   "user",
+					Attrs: waBinary.Attrs{"jid": j},
+					Content: []waBinary.Node{{
+						Tag:     "devices",
+						Content: []waBinary.Node{{Tag: "device-list", Content: devs}},
+					}},
+				})
+			}
+			return &waBinary.Node{
+				Tag: "iq",
+				Content: []waBinary.Node{{
+					Tag:     "usync",
+					Content: []waBinary.Node{{Tag: "list", Content: respUsers}},
+				}},
+			}, nil
+
+		case "encrypt":
+			keyNode, _ := n.ChildByTag("key")
+			var respUsers []waBinary.Node
+			for _, u := range keyNode.ChildrenByTag("user") {
+				j, _ := u.AttrJID("jid")
+				dev := peerDev
+				if j.User == ownLID.User {
+					dev = ownPhoneDev
+				}
+				respUsers = append(respUsers, makeTestPreKeyUserNode(j, dev, true))
+			}
+			return &waBinary.Node{
+				Tag:     "iq",
+				Content: []waBinary.Node{{Tag: "list", Content: respUsers}},
+			}, nil
+
+		case "w:g2":
+			return &waBinary.Node{
+				Tag: "iq",
+				Content: []waBinary.Node{{
+					Tag:   "group",
+					Attrs: waBinary.Attrs{"id": groupJID.User, "addressing_mode": "lid"},
+					Content: []waBinary.Node{
+						{Tag: "participant", Attrs: waBinary.Attrs{"jid": peerLID, "phone_number": peerPN}},
+						{Tag: "participant", Attrs: waBinary.Attrs{"jid": ownLID, "phone_number": cli.device.JID.ToNonAD()}},
+					},
+				}},
+			}, nil
+		}
+		return &waBinary.Node{Tag: "iq"}, nil
+	}
+
+	// 1. Direct message to PN should route via LID, set peer_recipient_pn, and include <device-identity> on pkmsg.
+	dmID, err := cli.SendText(ctx, peerPN, "hello dm")
+	if err != nil {
+		t.Fatalf("SendText DM: %v", err)
+	}
+	if len(sentNodes) != 1 {
+		t.Fatalf("expected 1 sent node, got %d", len(sentNodes))
+	}
+	dmNode := sentNodes[0]
+	if gotTo, _ := dmNode.AttrJID("to"); gotTo.String() != peerLID.String() {
+		t.Fatalf("DM to = %s, want %s", gotTo, peerLID)
+	}
+	if gotPN, _ := dmNode.AttrJID("peer_recipient_pn"); gotPN.String() != peerPN.String() {
+		t.Fatalf("DM peer_recipient_pn = %s, want %s", gotPN, peerPN)
+	}
+	if _, ok := dmNode.ChildByTag("device-identity"); !ok {
+		t.Fatal("DM pkmsg stanza missing <device-identity>")
+	}
+
+	// Verify ownPhoneDev can actually decrypt the pkmsg sent to ownLID:0!
+	partsNode, _ := dmNode.ChildByTag("participants")
+	var ownEnc []byte
+	for _, toN := range partsNode.ChildrenByTag("to") {
+		if j, _ := toN.AttrJID("jid"); j.User == ownLID.User && j.Device == 0 {
+			encN, _ := toN.ChildByTag("enc")
+			ownEnc = encN.BytesContent()
+		}
+	}
+	if len(ownEnc) == 0 {
+		t.Fatal("missing encrypted payload for own primary phone")
+	}
+	ownLocal := signal.LocalIdentity{
+		RegistrationID: ownPhoneDev.RegistrationID,
+		IdentityKey:    ownPhoneDev.IdentityKey,
+		SignedPreKeyID: ownPhoneDev.SignedPreKeyID,
+		SignedPreKey:   ownPhoneDev.SignedPreKey,
+	}
+	_, ownPT, _, _, err := signal.DecryptPreKeyMessage(nil, ownLocal, ownEnc, nil)
+	if err != nil {
+		t.Fatalf("own phone failed to decrypt pkmsg: %v", err)
+	}
+	unpadded, err := signal.UnpadMessage(ownPT)
+	if err != nil {
+		t.Fatalf("unpad own DM: %v", err)
+	}
+	parsedDM, err := wire.UnmarshalMessage(unpadded)
+	if err != nil || parsedDM.DeviceSentMessage == nil || parsedDM.DeviceSentMessage.Message.ExtractText() != "hello dm" {
+		t.Fatalf("unexpected decrypted DeviceSentMessage: %+v err=%v", parsedDM, err)
+	}
+
+	// 2. Group message should fetch w:g2 participants, distribute SKDM + skmsg, and set phash + addressing_mode.
+	grpID, err := cli.SendText(ctx, groupJID, "hello group")
+	if err != nil {
+		t.Fatalf("SendText Group: %v", err)
+	}
+	if len(sentNodes) != 2 {
+		t.Fatalf("expected 2 sent nodes, got %d", len(sentNodes))
+	}
+	grpNode := sentNodes[1]
+	if grpNode.AttrString("addressing_mode") != "lid" || grpNode.AttrString("phash") == "" {
+		t.Fatalf("group stanza missing addressing_mode/phash: %+v", grpNode.Attrs)
+	}
+	if _, ok := grpNode.ChildByTag("participants"); !ok {
+		t.Fatal("group stanza missing <participants> SKDM distribution")
+	}
+	if _, ok := grpNode.ChildByTag("enc"); !ok {
+		t.Fatal("group stanza missing <enc type=skmsg>")
+	}
+
+	// 3. Retry receipt on group message should resend with count="1" and embedded SKDM.
+	cli.handleRetryReceipt(ctx, &waBinary.Node{
+		Tag: "receipt",
+		Attrs: waBinary.Attrs{
+			"id":          grpID,
+			"from":        groupJID,
+			"participant": ownLID,
+			"type":        "retry",
+		},
+		Content: []waBinary.Node{
+			{Tag: "retry", Attrs: waBinary.Attrs{"count": "1"}},
+		},
+	})
+	if len(sentNodes) != 3 {
+		t.Fatalf("expected retry resend node (total 3), got %d (dmID=%s)", len(sentNodes), dmID)
+	}
+	retryNode := sentNodes[2]
+	encN, ok := retryNode.ChildByTag("enc")
+	if !ok || encN.AttrString("count") != "1" {
+		t.Fatalf("retry node missing <enc count=1>: %+v", retryNode)
 	}
 }

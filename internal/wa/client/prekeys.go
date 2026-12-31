@@ -148,13 +148,21 @@ func (c *Client) FetchPreKeys(ctx context.Context, users []types.JID) (map[types
 
 func parsePreKeyBundleNode(u waBinary.Node) (signal.PreKeyBundle, error) {
 	var b signal.PreKeyBundle
+	if _, hasErr := u.ChildByTag("error"); hasErr {
+		return b, fmt.Errorf("server returned prekey error")
+	}
 	regNode, ok := u.ChildByTag("registration")
 	if !ok || len(regNode.BytesContent()) != 4 {
 		return b, fmt.Errorf("missing registration")
 	}
 	b.RegistrationID = binary.BigEndian.Uint32(regNode.BytesContent())
 
-	identNode, ok := u.ChildByTag("identity")
+	keysNode := u
+	if kn, ok := u.ChildByTag("keys"); ok {
+		keysNode = kn
+	}
+
+	identNode, ok := keysNode.ChildByTag("identity")
 	if !ok {
 		return b, fmt.Errorf("missing identity")
 	}
@@ -164,7 +172,7 @@ func parsePreKeyBundleNode(u waBinary.Node) (signal.PreKeyBundle, error) {
 	}
 	b.IdentityKey = ik
 
-	skeyNode, ok := u.ChildByTag("skey")
+	skeyNode, ok := keysNode.ChildByTag("skey")
 	if !ok {
 		return b, fmt.Errorf("missing skey")
 	}
@@ -182,7 +190,7 @@ func parsePreKeyBundleNode(u waBinary.Node) (signal.PreKeyBundle, error) {
 	}
 	copy(b.SignedPreKeySig[:], ssigNode.BytesContent())
 
-	if keyNode, hasKey := u.ChildByTag("key"); hasKey {
+	if keyNode, hasKey := keysNode.ChildByTag("key"); hasKey {
 		kidNode, _ := keyNode.ChildByTag("id")
 		kvalNode, _ := keyNode.ChildByTag("value")
 		if pk, err := xeddsa.ParseKey32(kvalNode.BytesContent()); err == nil {

@@ -367,14 +367,14 @@ func unmarshalHistoryLIDMapping(b []byte) (HistoryLIDMapping, error) {
 			if err != nil {
 				return m, err
 			}
-			m.LID = string(raw)
+			m.PN = string(raw)
 			b = b[n:]
 		case num == 2 && typ == WireBytes:
 			raw, n, err := ConsumeBytes(b)
 			if err != nil {
 				return m, err
 			}
-			m.PN = string(raw)
+			m.LID = string(raw)
 			b = b[n:]
 		default:
 			n, err := SkipField(b, typ)
