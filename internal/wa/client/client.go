@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -77,6 +79,7 @@ type Options struct {
 	RootCertPub       [32]byte
 	KeepaliveInterval time.Duration
 	PreKeyBatchSize   int
+	Logger            *log.Logger
 	Now               func() time.Time
 }
 
@@ -89,6 +92,7 @@ type Client struct {
 	rootCertPub       [32]byte
 	keepaliveInterval time.Duration
 	preKeyBatchSize   int
+	logger            *log.Logger
 	nowFn             func() time.Time
 
 	mu        sync.RWMutex
@@ -135,6 +139,10 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
 
 	return &Client{
 		store:             opts.Store,
@@ -144,6 +152,7 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 		rootCertPub:       opts.RootCertPub,
 		keepaliveInterval: keepalive,
 		preKeyBatchSize:   pkBatch,
+		logger:            logger,
 		nowFn:             nowFn,
 	}, nil
 }
@@ -291,8 +300,10 @@ func (c *Client) connectionLoop(ctx context.Context, done chan struct{}) {
 }
 
 func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, stopLoop bool, sessionErr error) {
+	c.logger.Printf("dialing whatsapp websocket (paired=%v)", c.device.IsPaired())
 	raw, err := c.dialer(ctx)
 	if err != nil {
+		c.logger.Printf("dial error: %v", err)
 		return false, false, err
 	}
 
@@ -310,9 +321,11 @@ func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, s
 		Now:           c.nowFn,
 	})
 	if err != nil {
+		c.logger.Printf("noise handshake error: %v", err)
 		_ = raw.Close()
 		return false, false, err
 	}
+	c.logger.Printf("noise handshake succeeded")
 
 	c.mu.Lock()
 	c.conn = nc
@@ -335,7 +348,12 @@ func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, s
 		sessCancel()
 	}
 
-	nc.StartReadLoop(sessCtx, func(node *waBinary.Node) {
+	nc.StartReadLoopWithLogger(sessCtx, c.logger, func(node *waBinary.Node) {
+		childTag := ""
+		if kids := node.Children(); len(kids) > 0 {
+			childTag = kids[0].Tag
+		}
+		c.logger.Printf("recv <%s id=%q type=%q code=%q reason=%q child=%q>", node.Tag, node.AttrString("id"), node.AttrString("type"), node.AttrString("code"), node.AttrString("reason"), childTag)
 		switch node.Tag {
 		case "success":
 			c.connected.Store(true)
@@ -352,6 +370,7 @@ func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, s
 			code := node.AttrString("code")
 			if code == "515" {
 				// Expected immediately after QR pairing: reconnect immediately with paired credentials.
+				c.logger.Printf("stream:error 515 received, reconnecting with paired credentials")
 				signalExit(exitReason{restart: true})
 				return
 			}
@@ -377,6 +396,7 @@ func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, s
 			c.emit(EventRawNode{Node: node})
 		}
 	}, func(closeErr error) {
+		c.logger.Printf("read loop closed: %v", closeErr)
 		signalExit(exitReason{err: closeErr})
 	})
 

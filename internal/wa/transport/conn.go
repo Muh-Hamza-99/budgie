@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -168,6 +169,10 @@ func PerformClientHandshake(ctx context.Context, raw RawConn, cfg HandshakeConfi
 // StartReadLoop begins decrypting frames, routing IQ responses to waiters and all other
 // stanzas to onNode. Calls onClose once when the connection terminates.
 func (nc *NoiseConn) StartReadLoop(ctx context.Context, onNode func(*waBinary.Node), onClose func(error)) {
+	nc.StartReadLoopWithLogger(ctx, nil, onNode, onClose)
+}
+
+func (nc *NoiseConn) StartReadLoopWithLogger(ctx context.Context, logger *log.Logger, onNode func(*waBinary.Node), onClose func(error)) {
 	loopCtx, cancel := context.WithCancel(ctx)
 	nc.cancel = cancel
 	go func() {
@@ -192,6 +197,9 @@ func (nc *NoiseConn) StartReadLoop(ctx context.Context, onNode func(*waBinary.No
 			}
 			node, err := waBinary.Unmarshal(pt)
 			if err != nil {
+				if logger != nil {
+					logger.Printf("binary xml unmarshal error (len=%d): %v", len(pt), err)
+				}
 				continue
 			}
 			if id := node.AttrString("id"); id != "" && nc.deliverWaiter(id, node) {

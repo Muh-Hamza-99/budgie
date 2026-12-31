@@ -63,18 +63,18 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("open store: %w", err)
 	}
 
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.New(os.Stderr, "[budgied] ", log.LstdFlags)
+	}
+
 	be := opts.Backend
 	if be == nil {
-		be, err = NewWhatsAppBackend(ctx, st)
+		be, err = NewWhatsAppBackend(ctx, st, logger)
 		if err != nil {
 			_ = st.Close()
 			return nil, fmt.Errorf("init whatsapp backend: %w", err)
 		}
-	}
-
-	logger := opts.Logger
-	if logger == nil {
-		logger = log.New(os.Stderr, "[budgied] ", log.LstdFlags)
 	}
 
 	d := &Daemon{
@@ -729,6 +729,10 @@ func (d *Daemon) handleAuthLogin(ctx context.Context, sendStream func(any) error
 				stopQRTimer()
 				_ = sendStream(evt)
 				return errors.New(evt.Error)
+			case "disconnected":
+				if evt.Error != "" {
+					d.logger.Printf("auth.login session disconnected: %s", evt.Error)
+				}
 			}
 		case <-ctx.Done():
 			return ctx.Err()

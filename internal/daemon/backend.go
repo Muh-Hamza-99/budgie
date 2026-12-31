@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"mime"
 	"os"
 	"path/filepath"
@@ -42,8 +43,8 @@ type WhatsAppBackend struct {
 	cli *waClient.Client
 }
 
-func NewWhatsAppBackend(ctx context.Context, st *store.Store) (*WhatsAppBackend, error) {
-	cli, err := waClient.New(ctx, waClient.Options{Store: st})
+func NewWhatsAppBackend(ctx context.Context, st *store.Store, logger *log.Logger) (*WhatsAppBackend, error) {
+	cli, err := waClient.New(ctx, waClient.Options{Store: st, Logger: logger})
 	if err != nil {
 		return nil, err
 	}

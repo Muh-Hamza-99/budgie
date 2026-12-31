@@ -415,6 +415,7 @@ type ClientPayload struct {
 	Device            uint32                         // field 18
 	HasDevice         bool
 	DevicePairingData *DevicePairingRegistrationData // field 19
+	LC                int32                          // field 24
 	Pull              bool                           // field 33
 	HasPull           bool
 	LIDDBMigrated     bool                           // field 41
@@ -539,6 +540,9 @@ func (p *ClientPayload) Marshal() []byte {
 		dp = AppendBytes(dp, 7, d.BuildHash)
 		dp = AppendBytes(dp, 8, d.DeviceProps)
 		b = AppendBytes(b, 19, dp)
+	}
+	if p.LC != 0 {
+		b = AppendUint32(b, 24, uint32(p.LC))
 	}
 	if p.HasPull {
 		b = AppendBool(b, 33, p.Pull)

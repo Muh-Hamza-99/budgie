@@ -35,14 +35,16 @@ func (c *Client) makeQRCode(ref []byte) string {
 
 func (c *Client) handlePairDevice(ctx context.Context, node *waBinary.Node) {
 	// Acknowledge pair-device IQ immediately so the server keeps the session open.
-	_ = c.sendNode(ctx, waBinary.Node{
+	if err := c.sendNode(ctx, waBinary.Node{
 		Tag: "iq",
 		Attrs: waBinary.Attrs{
 			"to":   types.ServerJID,
 			"id":   node.AttrString("id"),
 			"type": "result",
 		},
-	})
+	}); err != nil {
+		c.logger.Printf("pair-device ack send error: %v", err)
+	}
 
 	pd, ok := node.ChildByTag("pair-device")
 	if !ok {
@@ -54,6 +56,7 @@ func (c *Client) handlePairDevice(ctx context.Context, node *waBinary.Node) {
 			codes = append(codes, c.makeQRCode(b))
 		}
 	}
+	c.logger.Printf("pair-device received %d QR refs", len(codes))
 	if len(codes) > 0 {
 		c.emit(EventQR{Codes: codes})
 	}
@@ -74,10 +77,13 @@ func (c *Client) handlePairSuccess(ctx context.Context, node *waBinary.Node) {
 	identNode, _ := ps.ChildByTag("device-identity")
 	rawHMAC := identNode.BytesContent()
 
+	c.logger.Printf("pair-success received: jid=%s lid=%s platform=%s ident_bytes=%d", jid, lid, platform, len(rawHMAC))
 	if err := c.verifyAndCompletePairing(ctx, reqID, rawHMAC, jid, lid, platform); err != nil {
+		c.logger.Printf("verifyAndCompletePairing FAILED: %v", err)
 		c.emit(EventPairError{Err: err})
 		return
 	}
+	c.logger.Printf("pair-device-sign sent successfully for %s", jid)
 	c.emit(EventPairSuccess{JID: jid, LID: lid, Platform: platform})
 }
 

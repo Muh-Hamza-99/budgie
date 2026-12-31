@@ -210,11 +210,12 @@ func (d *Device) BuildClientPayload(ver wire.AppVersion) *wire.ClientPayload {
 		payload.HasUsername = true
 		payload.Device = uint32(d.JID.Device)
 		payload.HasDevice = true
-		payload.Passive = false
+		payload.Passive = true
 		payload.HasPassive = true
 		payload.Pull = true
 		payload.HasPull = true
 		payload.LIDDBMigrated = true
+		payload.LC = 1
 		return payload
 	}
 
