@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"budgie/internal/config"
+	"budgie/internal/daemon"
+	"budgie/internal/tui"
 )
 
 const Version = "0.1.0-dev"
@@ -139,9 +141,17 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
-func runTUI(_ context.Context, out *Output, _ config.Config) int {
-	out.Errorf("budgie: interactive TUI coming in next step\n")
-	return 1
+func runTUI(ctx context.Context, out *Output, cfg config.Config) int {
+	if err := daemon.EnsureRunning(ctx, cfg); err != nil {
+		out.Errorf("budgie tui: %v\n", err)
+		return 1
+	}
+	ds := tui.NewIPCDataSource(cfg.SocketPath)
+	if err := tui.Run(ctx, ds); err != nil {
+		out.Errorf("budgie tui: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func printRootUsage(out *Output) {

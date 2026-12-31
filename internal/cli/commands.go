@@ -17,6 +17,7 @@ import (
 	"budgie/internal/config"
 	"budgie/internal/daemon"
 	"budgie/internal/ipc"
+	"budgie/internal/notify"
 	"budgie/internal/qr"
 	"budgie/internal/store"
 )
@@ -134,9 +135,21 @@ func runDaemon(ctx context.Context, out *Output, cfg config.Config, args []strin
 	case "run":
 		sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		notifier := notify.New(3 * time.Second)
 		d, err := daemon.New(sigCtx, daemon.Options{
 			Config: cfg,
 			Logger: log.New(out.Err, "[budgied] ", log.LstdFlags),
+			OnNotify: func(chat store.Chat, msg store.Message) {
+				title := chat.Name
+				if title == "" {
+					title = chat.JID
+				}
+				body := msg.TextBody
+				if body == "" && msg.MediaType != "" {
+					body = "[" + msg.MediaType + "]"
+				}
+				notifier.Notify(chat.JID, title, body)
+			},
 		})
 		if err != nil {
 			out.Errorf("budgie daemon run: %v\n", err)
