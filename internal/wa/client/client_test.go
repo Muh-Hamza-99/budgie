@@ -310,7 +310,7 @@ func TestQRPairingADV515RestartAndPreKeyUpload(t *testing.T) {
 	defer cli.Disconnect()
 
 	qr := <-qrReceived
-	if !strings.HasPrefix(qr, "REF-TOKEN-123,") {
+	if !strings.HasPrefix(qr, "https://wa.me/settings/linked_devices#REF-TOKEN-123,") {
 		t.Fatalf("unexpected QR payload: %q", qr)
 	}
 	ps := <-pairedCh

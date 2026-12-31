@@ -1,7 +1,11 @@
 package qr
 
 import (
+	"bytes"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 )
 
@@ -88,10 +92,9 @@ func Encode(data string) (*Code, error) {
 	return &Code{Version: spec.version, Size: size, Modules: best}, nil
 }
 
-// RenderHalfBlocks renders the QR code compactly using UTF-8 half-block characters
-// (2 module rows per terminal line) with a 2-module quiet zone.
+// RenderHalfBlocks renders the QR code with plain UTF-8 half-block characters (no ANSI escapes).
 func (c *Code) RenderHalfBlocks() string {
-	const quiet = 2
+	const quiet = 4
 	total := c.Size + 2*quiet
 	at := func(r, col int) bool {
 		mr, mc := r-quiet, col-quiet
@@ -106,7 +109,6 @@ func (c *Code) RenderHalfBlocks() string {
 		for col := 0; col < total; col++ {
 			top := at(r, col)
 			bot := r+1 < total && at(r+1, col)
-			// Invert for dark-background terminals (light quiet zone = full block).
 			switch {
 			case !top && !bot:
 				sb.WriteRune('█')
@@ -121,6 +123,114 @@ func (c *Code) RenderHalfBlocks() string {
 		sb.WriteByte('\n')
 	}
 	return sb.String()
+}
+
+// RenderANSIHalfBlocks renders a compact terminal QR code using explicit ANSI black/bright-white
+// foreground and background colors so character cells touch seamlessly without dark line-height gaps.
+func (c *Code) RenderANSIHalfBlocks() string {
+	const quiet = 4
+	total := c.Size + 2*quiet
+	at := func(r, col int) bool {
+		mr, mc := r-quiet, col-quiet
+		if mr < 0 || mr >= c.Size || mc < 0 || mc >= c.Size {
+			return false
+		}
+		return c.Modules[mr][mc]
+	}
+
+	const (
+		ansiWW = "\x1b[107m"    // white top + white bottom (solid bright-white bg space)
+		ansiBB = "\x1b[40m"     // black top + black bottom (solid black bg space)
+		ansiBW = "\x1b[30;107m" // black fg on bright-white bg (used for both ▀ and ▄)
+		ansiReset = "\x1b[0m"
+	)
+
+	var sb strings.Builder
+	for r := 0; r < total; r += 2 {
+		prevStyle := ""
+		for col := 0; col < total; col++ {
+			top := at(r, col)
+			bot := r+1 < total && at(r+1, col)
+			var style string
+			var ch rune
+			switch {
+			case !top && !bot:
+				style, ch = ansiWW, ' '
+			case top && bot:
+				style, ch = ansiBB, ' '
+			case top && !bot:
+				style, ch = ansiBW, '▀'
+			default: // !top && bot
+				style, ch = ansiBW, '▄'
+			}
+			if style != prevStyle {
+				sb.WriteString(style)
+				prevStyle = style
+			}
+			sb.WriteRune(ch)
+		}
+		sb.WriteString(ansiReset)
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
+// RenderANSISolidBlocks renders the QR code using pure 2-space ANSI background-colored cells
+// (zero Unicode block glyphs), eliminating all font line-height gaps on any terminal.
+func (c *Code) RenderANSISolidBlocks() string {
+	const quiet = 4
+	total := c.Size + 2*quiet
+	const (
+		ansiWhite = "\x1b[107m"
+		ansiBlack = "\x1b[40m"
+		ansiReset = "\x1b[0m"
+	)
+	var sb strings.Builder
+	for r := 0; r < total; r++ {
+		prev := ""
+		for col := 0; col < total; col++ {
+			mr, mc := r-quiet, col-quiet
+			dark := mr >= 0 && mr < c.Size && mc >= 0 && mc < c.Size && c.Modules[mr][mc]
+			style := ansiWhite
+			if dark {
+				style = ansiBlack
+			}
+			if style != prev {
+				sb.WriteString(style)
+				prev = style
+			}
+			sb.WriteString("  ")
+		}
+		sb.WriteString(ansiReset)
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
+// RenderPNG encodes the QR code as a crisp black-on-white PNG with a 4-module quiet zone.
+func (c *Code) RenderPNG(scale int) ([]byte, error) {
+	if scale <= 0 {
+		scale = 6
+	}
+	const quiet = 4
+	dim := (c.Size + 2*quiet) * scale
+	img := image.NewGray(image.Rect(0, 0, dim, dim))
+	for y := 0; y < dim; y++ {
+		mr := y/scale - quiet
+		for x := 0; x < dim; x++ {
+			mc := x/scale - quiet
+			v := uint8(255)
+			if mr >= 0 && mr < c.Size && mc >= 0 && mc < c.Size && c.Modules[mr][mc] {
+				v = 0
+			}
+			img.SetGray(x, y, color.Gray{Y: v})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func buildCodewords(raw []byte, spec versionSpec) []byte {
@@ -295,10 +405,11 @@ func placeFunctionPatterns(m, res [][]bool, spec versionSpec) {
 		m[i][6], res[i][6] = dark, true
 	}
 
-	// Alignment patterns.
-	for _, r := range spec.align {
-		for _, c := range spec.align {
-			if res[r][c] {
+	// Alignment patterns (skip only the 3 corners overlapping finder patterns).
+	lastIdx := len(spec.align) - 1
+	for ri, r := range spec.align {
+		for ci, c := range spec.align {
+			if (ri == 0 && ci == 0) || (ri == 0 && ci == lastIdx) || (ri == lastIdx && ci == 0) {
 				continue
 			}
 			for dr := -2; dr <= 2; dr++ {

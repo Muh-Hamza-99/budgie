@@ -29,7 +29,8 @@ func (c *Client) makeQRCode(ref []byte) string {
 	noise := base64.StdEncoding.EncodeToString(c.device.NoiseKey.Pub[:])
 	ident := base64.StdEncoding.EncodeToString(c.device.IdentityKey.Pub[:])
 	adv := base64.StdEncoding.EncodeToString(c.device.ADVSecret)
-	return fmt.Sprintf("%s,%s,%s,%s", string(ref), noise, ident, adv)
+	// Client type "9" = OtherWebClient per WhatsApp linked-devices QR spec.
+	return fmt.Sprintf("https://wa.me/settings/linked_devices#%s,%s,%s,%s,9", string(ref), noise, ident, adv)
 }
 
 func (c *Client) handlePairDevice(ctx context.Context, node *waBinary.Node) {

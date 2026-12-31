@@ -17,6 +17,7 @@ import (
 	"budgie/internal/config"
 	"budgie/internal/daemon"
 	"budgie/internal/ipc"
+	"budgie/internal/media"
 	"budgie/internal/notify"
 	"budgie/internal/qr"
 	"budgie/internal/store"
@@ -66,12 +67,23 @@ func runAuth(ctx context.Context, out *Output, cfg config.Config, args []string)
 		return 0
 
 	case "login":
+		solidMode := false
+		compactMode := false
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--solid":
+				solidMode = true
+			case "--compact":
+				compactMode = true
+			}
+		}
 		if err := daemon.EnsureRunning(ctx, cfg); err != nil {
 			out.Errorf("budgie auth login: %v\n", err)
 			return 1
 		}
 		sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		gfxProto := media.DetectGraphicsProto(nil)
 		qrCount := 0
 		err := ipc.NewClient(cfg.SocketPath).Stream(sigCtx, ipc.MethodAuthLogin, nil, func(evt ipc.Event) error {
 			if out.JSONMode {
@@ -91,8 +103,25 @@ func runAuth(ctx context.Context, out *Output, cfg config.Config, args []string)
 				code, err := qr.Encode(evt.QRCode)
 				if err != nil {
 					out.Printf("QR payload%s: %s\n", valid, evt.QRCode)
+					return nil
+				}
+				out.Printf("Scan this QR code in WhatsApp -> Linked Devices%s:\n\n", valid)
+				if out.Color && gfxProto == media.ProtoKitty && !solidMode && !compactMode {
+					if pngBytes, perr := code.RenderPNG(6); perr == nil {
+						out.Printf("%s\n", media.EncodeKittyPNG(pngBytes, 44, 22))
+						return nil
+					}
+				}
+				if out.Color {
+					if solidMode {
+						out.Printf("%s\n", code.RenderANSISolidBlocks())
+					} else {
+						// Default: gap-free ANSI background-colored half-blocks (fits standard terminal heights).
+						// Use --solid for 2-space glyph-free blocks if your terminal font still shows half-block seams.
+						out.Printf("%s\n", code.RenderANSIHalfBlocks())
+					}
 				} else {
-					out.Printf("Scan this QR code in WhatsApp -> Linked Devices%s:\n\n%s\n", valid, code.RenderHalfBlocks())
+					out.Printf("%s\n", code.RenderHalfBlocks())
 				}
 			case "pair_success":
 				out.Printf("%s Paired device %s\n", out.Green("✓"), evt.JID)
