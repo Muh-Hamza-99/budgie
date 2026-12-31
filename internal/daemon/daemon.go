@@ -41,7 +41,12 @@ type Daemon struct {
 	onNotify  func(store.Chat, store.Message)
 	startedAt time.Time
 
+	runCtx context.Context
 	cancel context.CancelFunc
+
+	loginMu        sync.Mutex
+	qrFirstTimeout time.Duration
+	qrNextTimeout  time.Duration
 
 	subMu sync.RWMutex
 	subs  map[uint64]chan ipc.Event
@@ -73,14 +78,16 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 	}
 
 	d := &Daemon{
-		cfg:       opts.Config,
-		store:     st,
-		backend:   be,
-		queue:     sendqueue.New(opts.Config.SendMinJitter, opts.Config.SendMaxJitter, 64),
-		logger:    logger,
-		onNotify:  opts.OnNotify,
-		startedAt: time.Now(),
-		subs:      make(map[uint64]chan ipc.Event),
+		cfg:            opts.Config,
+		store:          st,
+		backend:        be,
+		queue:          sendqueue.New(opts.Config.SendMinJitter, opts.Config.SendMaxJitter, 64),
+		logger:         logger,
+		onNotify:       opts.OnNotify,
+		startedAt:      time.Now(),
+		qrFirstTimeout: 60 * time.Second,
+		qrNextTimeout:  20 * time.Second,
+		subs:           make(map[uint64]chan ipc.Event),
 	}
 	d.ipcSrv = ipc.NewServer(opts.Config.SocketPath, d.handleRPC)
 	be.OnEvent(d.handleBackendEvent)
@@ -90,6 +97,7 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 // Start binds the Unix socket, writes PID, connects WhatsApp (if paired), and serves until ctx cancels.
 func (d *Daemon) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
+	d.runCtx = runCtx
 	d.cancel = cancel
 	defer cancel()
 
@@ -164,8 +172,8 @@ func (d *Daemon) handleBackendEvent(raw any) {
 
 	switch e := raw.(type) {
 	case waClient.EventQR:
-		for _, code := range e.Codes {
-			d.publish(ipc.Event{Type: "qr", QRCode: code, Timestamp: time.Now().Unix()})
+		if len(e.Codes) > 0 {
+			d.publish(ipc.Event{Type: "qr_batch", QRCodes: append([]string(nil), e.Codes...), Timestamp: time.Now().Unix()})
 		}
 	case waClient.EventPairSuccess:
 		d.publish(ipc.Event{Type: "pair_success", JID: e.JID.String(), Timestamp: time.Now().Unix()})
@@ -352,34 +360,7 @@ func (d *Daemon) handleRPC(ctx context.Context, req ipc.Request, sendStream func
 		return map[string]bool{"ok": true}, nil
 
 	case ipc.MethodAuthLogin:
-		if d.backend.IsPaired() && d.backend.IsConnected() {
-			jid, _, _ := d.backend.DeviceInfo()
-			_ = sendStream(ipc.Event{Type: "connected", JID: jid, Timestamp: time.Now().Unix()})
-			return nil, nil
-		}
-		subID, ch := d.subscribe()
-		defer d.unsubscribe(subID)
-		if err := d.backend.Connect(ctx); err != nil {
-			return nil, err
-		}
-		for {
-			select {
-			case evt, ok := <-ch:
-				if !ok {
-					return nil, nil
-				}
-				if evt.Type == "qr" || evt.Type == "pair_success" || evt.Type == "pair_error" || evt.Type == "connected" {
-					if err := sendStream(evt); err != nil {
-						return nil, err
-					}
-					if evt.Type == "connected" || evt.Type == "pair_error" {
-						return nil, nil
-					}
-				}
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
+		return nil, d.handleAuthLogin(ctx, sendStream)
 
 	case ipc.MethodChatsList:
 		var p ipc.ChatsListParams
@@ -627,6 +608,131 @@ func (d *Daemon) handleRPC(ctx context.Context, req ipc.Request, sendStream func
 
 	default:
 		return nil, errors.New("unknown rpc method: " + req.Method)
+	}
+}
+
+func (d *Daemon) handleAuthLogin(ctx context.Context, sendStream func(any) error) error {
+	if d.backend.IsPaired() && d.backend.IsConnected() {
+		jid, _, _ := d.backend.DeviceInfo()
+		return sendStream(ipc.Event{Type: "connected", JID: jid, Timestamp: time.Now().Unix()})
+	}
+
+	d.loginMu.Lock()
+	defer d.loginMu.Unlock()
+
+	if d.backend.IsPaired() && d.backend.IsConnected() {
+		jid, _, _ := d.backend.DeviceInfo()
+		return sendStream(ipc.Event{Type: "connected", JID: jid, Timestamp: time.Now().Unix()})
+	}
+
+	connectCtx := d.runCtx
+	if connectCtx == nil {
+		connectCtx = context.Background()
+	}
+
+	// For unpaired login, always reset any stale unpaired session so WhatsApp sends fresh QR refs.
+	if !d.backend.IsPaired() {
+		d.backend.Disconnect()
+	}
+
+	subID, ch := d.subscribe()
+	defer d.unsubscribe(subID)
+
+	if err := d.backend.Connect(connectCtx); err != nil {
+		return err
+	}
+
+	// Tear down an unpaired session if the caller aborts or QR codes time out.
+	paired := d.backend.IsPaired()
+	defer func() {
+		if !paired && !d.backend.IsPaired() {
+			d.backend.Disconnect()
+		}
+	}()
+
+	var pendingQRs []string
+	var qrTimer *time.Timer
+	var qrTimerCh <-chan time.Time
+	stopQRTimer := func() {
+		if qrTimer != nil {
+			if !qrTimer.Stop() {
+				select {
+				case <-qrTimer.C:
+				default:
+				}
+			}
+			qrTimer = nil
+			qrTimerCh = nil
+		}
+	}
+	defer stopQRTimer()
+
+	emitNextQR := func() error {
+		if len(pendingQRs) == 0 {
+			stopQRTimer()
+			return errors.New("QR login timed out; run 'budgie auth login' again")
+		}
+		timeout := d.qrNextTimeout
+		if len(pendingQRs) >= 6 {
+			timeout = d.qrFirstTimeout
+		}
+		code := pendingQRs[0]
+		pendingQRs = pendingQRs[1:]
+
+		if err := sendStream(ipc.Event{
+			Type:      "qr",
+			QRCode:    code,
+			Timeout:   int(timeout.Seconds()),
+			Timestamp: time.Now().Unix(),
+		}); err != nil {
+			return err
+		}
+		stopQRTimer()
+		qrTimer = time.NewTimer(timeout)
+		qrTimerCh = qrTimer.C
+		return nil
+	}
+
+	for {
+		select {
+		case <-qrTimerCh:
+			if err := emitNextQR(); err != nil {
+				return err
+			}
+		case evt, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			switch evt.Type {
+			case "qr_batch":
+				if paired || len(evt.QRCodes) == 0 {
+					continue
+				}
+				pendingQRs = append([]string(nil), evt.QRCodes...)
+				if err := emitNextQR(); err != nil {
+					return err
+				}
+			case "pair_success":
+				paired = true
+				pendingQRs = nil
+				stopQRTimer()
+				if err := sendStream(evt); err != nil {
+					return err
+				}
+			case "connected":
+				paired = true
+				pendingQRs = nil
+				stopQRTimer()
+				return sendStream(evt)
+			case "pair_error":
+				pendingQRs = nil
+				stopQRTimer()
+				_ = sendStream(evt)
+				return errors.New(evt.Error)
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 

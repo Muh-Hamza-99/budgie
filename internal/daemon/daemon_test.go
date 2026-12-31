@@ -178,6 +178,86 @@ func TestPruneMediaCacheTTLAndSize(t *testing.T) {
 	}
 }
 
+func TestAuthLoginSingleQRAtATimeAndReLoginNoStall(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "bg-qr-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(base)
+
+	cfg := config.Config{
+		DataDir:            filepath.Join(base, "data"),
+		CacheDir:           filepath.Join(base, "cache"),
+		MediaDir:           filepath.Join(base, "cache", "media"),
+		RuntimeDir:         base,
+		DBPath:             filepath.Join(base, "data", "budgie.db"),
+		LogPath:            filepath.Join(base, "data", "budgie.log"),
+		SocketPath:         filepath.Join(base, "budgie.sock"),
+		PIDPath:            filepath.Join(base, "budgie.pid"),
+		MediaRetentionTTL:  24 * time.Hour,
+		MediaMaxCacheBytes: 10 << 20,
+	}
+
+	fake := NewFakeBackend("") // unpaired
+	ctx, cancel := context.WithCancel(context.Background())
+	d, err := New(ctx, Options{Config: cfg, Backend: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.qrFirstTimeout = 150 * time.Millisecond
+	d.qrNextTimeout = 150 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() { done <- d.Start(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	cli := ipc.NewClient(cfg.SocketPath)
+	for i := 0; i < 100 && !cli.Ping(context.Background()); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !cli.Ping(context.Background()) {
+		t.Fatal("daemon failed to start")
+	}
+
+	// Run #1: must emit ONLY 1 QR immediately (not all 3 at once), then cancel cleanly.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	var got1 []string
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		cancel1()
+	}()
+	_ = cli.Stream(ctx1, ipc.MethodAuthLogin, nil, func(e ipc.Event) error {
+		if e.Type == "qr" {
+			got1 = append(got1, e.QRCode)
+		}
+		return nil
+	})
+	if len(got1) != 1 || got1[0] != "FAKE-QR-1,NOISE,IDENT,ADV" {
+		t.Fatalf("run #1 expected exactly 1 QR immediately, got %v", got1)
+	}
+
+	// Run #2 right after cancel: must NOT stall and must immediately receive a fresh QR!
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	var got2 []string
+	_ = cli.Stream(ctx2, ipc.MethodAuthLogin, nil, func(e ipc.Event) error {
+		if e.Type == "qr" {
+			got2 = append(got2, e.QRCode)
+			if len(got2) == 2 {
+				// Confirm timer rotates to QR #2 cleanly.
+				cancel2()
+			}
+		}
+		return nil
+	})
+	if len(got2) != 2 || got2[0] != "FAKE-QR-1,NOISE,IDENT,ADV" || got2[1] != "FAKE-QR-2,NOISE,IDENT,ADV" {
+		t.Fatalf("run #2 expected QR-1 then rotated QR-2 without stalling, got %v", got2)
+	}
+}
+
 func TestGenerateLaunchdPlistValid(t *testing.T) {
 	plist := GenerateLaunchdPlist("/usr/local/bin/budgie", "/tmp/budgie.log")
 	if runtime.GOOS == "darwin" {

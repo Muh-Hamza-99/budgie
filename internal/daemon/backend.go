@@ -247,12 +247,18 @@ func NewFakeBackend(jid string) *FakeBackend {
 func (f *FakeBackend) Connect(context.Context) error {
 	f.mu.Lock()
 	f.Connected = f.Paired
+	paired := f.Paired
+	jidStr := f.JID
 	f.mu.Unlock()
-	if !f.Paired {
-		f.Emit(waClient.EventQR{Codes: []string{"FAKE-QR-REF,NOISE,IDENT,ADV"}})
+	if !paired {
+		go f.Emit(waClient.EventQR{Codes: []string{
+			"FAKE-QR-1,NOISE,IDENT,ADV",
+			"FAKE-QR-2,NOISE,IDENT,ADV",
+			"FAKE-QR-3,NOISE,IDENT,ADV",
+		}})
 	} else {
-		j, _ := types.ParseJID(f.JID)
-		f.Emit(waClient.EventConnected{JID: j})
+		j, _ := types.ParseJID(jidStr)
+		go f.Emit(waClient.EventConnected{JID: j})
 	}
 	return nil
 }

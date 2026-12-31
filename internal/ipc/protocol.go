@@ -52,6 +52,8 @@ type Event struct {
 	Timestamp int64           `json:"timestamp,omitempty"`
 	Message   *store.Message  `json:"message,omitempty"`
 	QRCode    string          `json:"qr_code,omitempty"`
+	QRCodes   []string        `json:"qr_codes,omitempty"`
+	Timeout   int             `json:"timeout_sec,omitempty"`
 	State     string          `json:"state,omitempty"`
 	SenderJID string          `json:"sender_jid,omitempty"`
 	MessageID string          `json:"message_id,omitempty"`

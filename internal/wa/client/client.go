@@ -247,7 +247,15 @@ func (c *Client) Logout(ctx context.Context) error {
 }
 
 func (c *Client) connectionLoop(ctx context.Context, done chan struct{}) {
-	defer close(done)
+	defer func() {
+		c.runMu.Lock()
+		if c.runDone == done {
+			c.runCancel = nil
+			c.runDone = nil
+		}
+		c.runMu.Unlock()
+		close(done)
+	}()
 	backoff := 1 * time.Second
 	const maxBackoff = 60 * time.Second
 

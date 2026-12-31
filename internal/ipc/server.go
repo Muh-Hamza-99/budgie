@@ -147,7 +147,23 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
 			return writeResp(Response{ID: req.ID, Result: raw, Stream: true})
 		}
 
-		res, err := s.handler(connCtx, req, sendStream)
+		reqCtx := connCtx
+		var reqCancel context.CancelFunc
+		if req.Method == MethodAuthLogin || req.Method == MethodEventsSubscribe {
+			// Streaming RPCs never receive further client frames; watch for EOF so
+			// Ctrl+C on the client cancels the server handler immediately.
+			reqCtx, reqCancel = context.WithCancel(connCtx)
+			go func() {
+				var b [1]byte
+				_, _ = conn.Read(b[:])
+				reqCancel()
+			}()
+		}
+
+		res, err := s.handler(reqCtx, req, sendStream)
+		if reqCancel != nil {
+			reqCancel()
+		}
 		if err != nil {
 			_ = writeResp(Response{ID: req.ID, Error: err.Error(), Done: true})
 			continue

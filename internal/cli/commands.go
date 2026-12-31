@@ -72,17 +72,27 @@ func runAuth(ctx context.Context, out *Output, cfg config.Config, args []string)
 		}
 		sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		qrCount := 0
 		err := ipc.NewClient(cfg.SocketPath).Stream(sigCtx, ipc.MethodAuthLogin, nil, func(evt ipc.Event) error {
 			if out.JSONMode {
 				return out.WriteJSON(evt)
 			}
 			switch evt.Type {
 			case "qr":
+				qrCount++
+				if out.Color && qrCount > 1 {
+					// Clear previous QR on TTY so only one active QR is shown at a time.
+					out.Printf("\x1b[2J\x1b[H")
+				}
+				valid := ""
+				if evt.Timeout > 0 {
+					valid = fmt.Sprintf(" (valid %ds)", evt.Timeout)
+				}
 				code, err := qr.Encode(evt.QRCode)
 				if err != nil {
-					out.Printf("QR payload: %s\n", evt.QRCode)
+					out.Printf("QR payload%s: %s\n", valid, evt.QRCode)
 				} else {
-					out.Printf("Scan this QR code in WhatsApp -> Linked Devices:\n\n%s\n", code.RenderHalfBlocks())
+					out.Printf("Scan this QR code in WhatsApp -> Linked Devices%s:\n\n%s\n", valid, code.RenderHalfBlocks())
 				}
 			case "pair_success":
 				out.Printf("%s Paired device %s\n", out.Green("✓"), evt.JID)
