@@ -53,6 +53,7 @@ func (c *Client) decryptAndDispatchMessage(ctx context.Context, node *waBinary.N
 
 	myJID := c.Device().JID
 	isFromMe := !myJID.IsEmpty() && senderJID.ToNonAD().User == myJID.User && senderJID.ToNonAD().Server == myJID.Server
+	category := node.AttrString("category")
 
 	var decrypted *wire.Message
 	for _, enc := range node.ChildrenByTag("enc") {
@@ -63,14 +64,17 @@ func (c *Client) decryptAndDispatchMessage(ctx context.Context, node *waBinary.N
 		}
 		pt, err := c.decryptEncChild(ctx, chatJID, senderJID, encType, ct)
 		if err != nil {
+			c.logger.Printf("decrypt <%s> id=%s from=%s failed: %v", encType, msgID, senderJID, err)
 			continue
 		}
 		unpadded, err := signal.UnpadMessage(pt)
 		if err != nil {
+			c.logger.Printf("unpad id=%s failed: %v", msgID, err)
 			continue
 		}
 		parsed, err := wire.UnmarshalMessage(unpadded)
 		if err != nil {
+			c.logger.Printf("unmarshal e2e id=%s failed: %v", msgID, err)
 			continue
 		}
 		// Always process embedded SenderKeyDistributionMessage before handling body.
@@ -93,15 +97,30 @@ func (c *Client) decryptAndDispatchMessage(ctx context.Context, node *waBinary.N
 	if hasParticipant {
 		ackAttrs["participant"] = participantJID
 	}
-	_ = c.sendNode(ctx, waBinary.Node{Tag: "ack", Attrs: ackAttrs})
+	if err := c.sendNode(ctx, waBinary.Node{Tag: "ack", Attrs: ackAttrs}); err != nil {
+		c.logger.Printf("ack message id=%s failed: %v", msgID, err)
+	}
 
 	if decrypted == nil {
 		return
 	}
 
+	// Send peer_msg receipt for peer-category sync messages from the primary phone.
+	if category == "peer" && msgID != "" {
+		_ = c.sendNode(ctx, waBinary.Node{
+			Tag: "receipt",
+			Attrs: waBinary.Attrs{
+				"id":   msgID,
+				"to":   fromJID,
+				"type": "peer_msg",
+			},
+		})
+	}
+
 	// Handle protocol messages (AppState keys & HistorySync notifications).
 	if decrypted.ProtocolMessage != nil {
 		pm := decrypted.ProtocolMessage
+		c.logger.Printf("protocol message id=%s type=%d (hist=%v appstate_keys=%d)", msgID, pm.Type, pm.HistorySyncNotification != nil, len(pm.AppStateSyncKeys))
 		if pm.Type == wire.ProtocolTypeAppStateSyncKeyShare && len(pm.AppStateSyncKeys) > 0 {
 			for _, k := range pm.AppStateSyncKeys {
 				_ = c.store.PutAppStateKey(ctx, store.AppStateKeyRecord{
@@ -111,7 +130,18 @@ func (c *Client) decryptAndDispatchMessage(ctx context.Context, node *waBinary.N
 				})
 			}
 		}
-		if pm.Type == wire.ProtocolTypeHistorySyncNotif && pm.HistorySyncNotification != nil {
+		if pm.HistorySyncNotification != nil {
+			// Acknowledge history sync notification back to primary phone so linking completes!
+			if msgID != "" && !myJID.IsEmpty() {
+				_ = c.sendNode(ctx, waBinary.Node{
+					Tag: "receipt",
+					Attrs: waBinary.Attrs{
+						"id":   msgID,
+						"type": "hist_sync",
+						"to":   myJID.ToNonAD(),
+					},
+				})
+			}
 			c.emit(EventHistorySync{Notification: pm.HistorySyncNotification})
 		}
 	}

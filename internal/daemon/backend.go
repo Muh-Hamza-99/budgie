@@ -36,6 +36,7 @@ type Backend interface {
 	SendReaction(ctx context.Context, chatJID, targetMsgID string, targetFromMe bool, emoji string) (string, error)
 	MarkRead(ctx context.Context, chatJID, senderJID string, msgIDs []string) error
 	DownloadMedia(ctx context.Context, msg store.Message, destDir string) (string, error)
+	DownloadHistorySync(ctx context.Context, notif *wire.HistorySyncNotification) (wire.HistorySync, error)
 }
 
 // WhatsAppBackend wraps our from-scratch wa/client.Client.
@@ -174,6 +175,31 @@ func (b *WhatsAppBackend) DownloadMedia(ctx context.Context, msg store.Message, 
 		return "", err
 	}
 	return destPath, nil
+}
+
+func (b *WhatsAppBackend) DownloadHistorySync(ctx context.Context, notif *wire.HistorySyncNotification) (wire.HistorySync, error) {
+	if notif == nil {
+		return wire.HistorySync{}, fmt.Errorf("nil history sync notification")
+	}
+	if len(notif.InitialHistBootstrapInlineBytes) > 0 {
+		return waClient.DecodeHistorySyncBlob(notif.InitialHistBootstrapInlineBytes)
+	}
+	tmp, err := os.CreateTemp("", "budgie-histsync-*")
+	if err != nil {
+		return wire.HistorySync{}, err
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpPath)
+
+	if err := b.cli.DownloadMediaToFile(ctx, notif.DirectPath, notif.MediaKey, notif.FileSHA256, notif.FileEncSHA256, waMedia.MediaHistory, tmpPath); err != nil {
+		return wire.HistorySync{}, err
+	}
+	compressed, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return wire.HistorySync{}, err
+	}
+	return waClient.DecodeHistorySyncBlob(compressed)
 }
 
 func detectMediaKind(path string) (waMedia.MediaType, string, string) {
@@ -359,4 +385,11 @@ func (f *FakeBackend) DownloadMedia(_ context.Context, msg store.Message, destDi
 		return "", err
 	}
 	return p, nil
+}
+
+func (f *FakeBackend) DownloadHistorySync(_ context.Context, notif *wire.HistorySyncNotification) (wire.HistorySync, error) {
+	if notif != nil && len(notif.InitialHistBootstrapInlineBytes) > 0 {
+		return waClient.DecodeHistorySyncBlob(notif.InitialHistBootstrapInlineBytes)
+	}
+	return wire.HistorySync{}, nil
 }

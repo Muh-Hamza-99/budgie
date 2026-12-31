@@ -259,14 +259,19 @@ func TestQRPairingADV515RestartAndPreKeyUpload(t *testing.T) {
 					return
 				}
 
-				// Session 2: Authenticated reconnect -> <success> -> prekey count=0 -> prekey upload!
+				// Session 2: Authenticated reconnect -> <success> -> prekey count=0 -> prekey upload -> <active/>!
 				_ = srv.sendNode(dctx, waBinary.Node{Tag: "success"})
 				for {
 					req, err := srv.readNode(dctx)
 					if err != nil {
 						return
 					}
-					if req.Tag == "iq" && req.AttrString("xmlns") == "encrypt" {
+					if req.Tag == "iq" && req.AttrString("xmlns") == "passive" {
+						_ = srv.sendNode(dctx, waBinary.Node{
+							Tag:   "iq",
+							Attrs: waBinary.Attrs{"id": req.AttrString("id"), "type": "result", "from": types.ServerJID},
+						})
+					} else if req.Tag == "iq" && req.AttrString("xmlns") == "encrypt" {
 						if req.AttrString("type") == "get" {
 							_ = srv.sendNode(dctx, waBinary.Node{
 								Tag:     "iq",

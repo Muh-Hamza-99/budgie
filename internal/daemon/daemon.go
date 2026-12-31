@@ -210,11 +210,24 @@ func (d *Daemon) handleBackendEvent(raw any) {
 	case waClient.EventMessage:
 		d.ingestIncomingMessage(ctx, e)
 	case waClient.EventHistorySync:
-		if e.Notification != nil && len(e.Notification.InitialHistBootstrapInlineBytes) > 0 {
-			if hs, err := waClient.DecodeHistorySyncBlob(e.Notification.InitialHistBootstrapInlineBytes); err == nil {
-				_, _, _ = waClient.IngestHistorySync(ctx, d.store, hs)
+		if e.Notification != nil {
+			notif := e.Notification
+			go func() {
+				hctx, hcancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer hcancel()
+				hs, err := d.backend.DownloadHistorySync(hctx, notif)
+				if err != nil {
+					d.logger.Printf("history sync download/decode failed: %v", err)
+					return
+				}
+				cc, mc, err := waClient.IngestHistorySync(hctx, d.store, hs)
+				if err != nil {
+					d.logger.Printf("history sync ingest failed: %v", err)
+					return
+				}
+				d.logger.Printf("history sync ingested type=%d chunk=%d chats=%d msgs=%d", hs.SyncType, hs.ChunkOrder, cc, mc)
 				d.publish(ipc.Event{Type: "chat_update", Timestamp: time.Now().Unix()})
-			}
+			}()
 		}
 	}
 }

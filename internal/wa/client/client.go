@@ -361,6 +361,7 @@ func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, s
 		case "failure":
 			reason := node.AttrString("reason")
 			if reason == "401" {
+				c.clearStaleDevice(sessCtx)
 				c.emit(EventLoggedOut{Reason: "401"})
 				signalExit(exitReason{stop: true, err: errors.New("logged out (401)")})
 			} else {
@@ -374,7 +375,13 @@ func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, s
 				signalExit(exitReason{restart: true})
 				return
 			}
-			if _, replaced := node.ChildByTag("conflict"); replaced {
+			if conflict, replaced := node.ChildByTag("conflict"); replaced {
+				if code == "401" || conflict.AttrString("type") == "device_removed" {
+					c.clearStaleDevice(sessCtx)
+					c.emit(EventLoggedOut{Reason: "device_removed"})
+					signalExit(exitReason{stop: true, err: errors.New("device removed (401)")})
+					return
+				}
 				c.emit(EventStreamReplaced{})
 				signalExit(exitReason{stop: true, err: errors.New("stream replaced")})
 				return
@@ -431,10 +438,61 @@ func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, s
 	return res.restart, res.stop, res.err
 }
 
-func (c *Client) onLoginSuccess(ctx context.Context) {
-	if cnt, err := c.GetServerPreKeyCount(ctx); err == nil && cnt < MinPreKeyCount {
-		_ = c.UploadPreKeys(ctx, c.preKeyBatchSize)
+// SetPassive informs WhatsApp servers whether this companion is active (false) or passive (true).
+// Sending <active/> immediately after <success> is required for the primary phone to push initial sync messages.
+func (c *Client) SetPassive(ctx context.Context, passive bool) error {
+	tag := "active"
+	if passive {
+		tag = "passive"
 	}
+	_, err := c.sendIQ(ctx, waBinary.Node{
+		Tag: "iq",
+		Attrs: waBinary.Attrs{
+			"xmlns": "passive",
+			"type":  "set",
+			"to":    types.ServerJID,
+		},
+		Content: []waBinary.Node{{Tag: tag}},
+	})
+	return err
+}
+
+func (c *Client) clearStaleDevice(ctx context.Context) {
+	c.logger.Printf("clearing invalidated local device credentials after 401")
+	_ = c.store.ClearDevice(ctx)
+	if fresh, err := NewFreshDevice(); err == nil {
+		c.mu.Lock()
+		c.device = fresh
+		c.mu.Unlock()
+	}
+}
+
+func (c *Client) onLoginSuccess(ctx context.Context) {
+	dbCount, _ := c.store.CountUploadedPreKeys(ctx)
+	serverCount, err := c.GetServerPreKeyCount(ctx)
+	if err != nil {
+		c.logger.Printf("get server prekey count error: %v", err)
+	} else {
+		c.logger.Printf("prekey counts: db=%d server=%d", dbCount, serverCount)
+		if serverCount < MinPreKeyCount || dbCount < MinPreKeyCount {
+			batch := c.preKeyBatchSize
+			if dbCount == 0 && serverCount == 0 && batch == DefaultPreKeyBatch {
+				batch = 812
+			}
+			if uerr := c.UploadPreKeys(ctx, batch); uerr != nil {
+				c.logger.Printf("upload %d prekeys failed: %v", batch, uerr)
+			} else {
+				c.logger.Printf("uploaded %d prekeys to server", batch)
+			}
+		}
+	}
+
+	if err := c.SetPassive(ctx, false); err != nil {
+		c.logger.Printf("post-connect SetPassive(false) failed: %v", err)
+	} else {
+		c.logger.Printf("post-connect <active/> acknowledged by server")
+	}
+
 	c.emit(EventConnected{JID: c.Device().JID})
 }
 
