@@ -1,0 +1,555 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"budgie/internal/store"
+	waBinary "budgie/internal/wa/binary"
+	"budgie/internal/wa/signal"
+	"budgie/internal/wa/transport"
+	"budgie/internal/wa/types"
+	"budgie/internal/wa/wire"
+)
+
+// Typed protocol events emitted by Client.
+type (
+	EventQR struct {
+		Codes []string
+	}
+	EventPairSuccess struct {
+		JID      types.JID
+		LID      types.JID
+		Platform string
+	}
+	EventPairError struct {
+		Err error
+	}
+	EventConnected struct {
+		JID types.JID
+	}
+	EventDisconnected struct {
+		Err error
+	}
+	EventLoggedOut struct {
+		Reason string
+	}
+	EventStreamReplaced struct{}
+	EventMessage        struct {
+		ID          string
+		ChatJID     types.JID
+		SenderJID   types.JID
+		Timestamp   int64
+		PushName    string
+		IsFromMe    bool
+		Message     *wire.Message
+	}
+	EventReceipt struct {
+		ChatJID    types.JID
+		SenderJID  types.JID
+		MessageIDs []string
+		Status     string // "delivered" | "read" | "played"
+		Timestamp  int64
+	}
+	EventChatPresence struct {
+		ChatJID   types.JID
+		SenderJID types.JID
+		State     string // "composing" | "paused"
+	}
+	EventHistorySync struct {
+		Notification *wire.HistorySyncNotification
+	}
+	EventRawNode struct {
+		Node *waBinary.Node
+	}
+)
+
+// Options configures a WhatsApp Multi-Device Client.
+type Options struct {
+	Store             *store.Store
+	Dialer            func(ctx context.Context) (transport.RawConn, error)
+	HTTPClient        *http.Client
+	RootCertPub       [32]byte
+	KeepaliveInterval time.Duration
+	PreKeyBatchSize   int
+	Now               func() time.Time
+}
+
+// Client is Budgie's from-scratch WhatsApp Multi-Device protocol client.
+type Client struct {
+	store             *store.Store
+	device            *Device
+	dialer            func(ctx context.Context) (transport.RawConn, error)
+	httpClient        *http.Client
+	rootCertPub       [32]byte
+	keepaliveInterval time.Duration
+	preKeyBatchSize   int
+	nowFn             func() time.Time
+
+	mu        sync.RWMutex
+	conn      *transport.NoiseConn
+	connected atomic.Bool
+	handlers  []func(any)
+
+	runMu     sync.Mutex
+	runCancel context.CancelFunc
+	runDone   chan struct{}
+
+	// Optional hooks for Step 7 messaging/media modules.
+	onMessageNode func(context.Context, *waBinary.Node)
+}
+
+// New creates a Client backed by st, loading or generating the local Device identity.
+func New(ctx context.Context, opts Options) (*Client, error) {
+	if opts.Store == nil {
+		return nil, errors.New("wa client: Store is required")
+	}
+	dev, err := LoadOrCreateDevice(ctx, opts.Store)
+	if err != nil {
+		return nil, err
+	}
+	httpCli := opts.HTTPClient
+	if httpCli == nil {
+		httpCli = &http.Client{Timeout: 30 * time.Second}
+	}
+	dialer := opts.Dialer
+	if dialer == nil {
+		dialer = func(dctx context.Context) (transport.RawConn, error) {
+			return transport.DialWebSocket(dctx, transport.WhatsAppWSURL, httpCli)
+		}
+	}
+	keepalive := opts.KeepaliveInterval
+	if keepalive <= 0 {
+		keepalive = 25 * time.Second
+	}
+	pkBatch := opts.PreKeyBatchSize
+	if pkBatch <= 0 {
+		pkBatch = DefaultPreKeyBatch
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return &Client{
+		store:             opts.Store,
+		device:            dev,
+		dialer:            dialer,
+		httpClient:        httpCli,
+		rootCertPub:       opts.RootCertPub,
+		keepaliveInterval: keepalive,
+		preKeyBatchSize:   pkBatch,
+		nowFn:             nowFn,
+	}, nil
+}
+
+// AddEventHandler registers a callback receiving typed protocol events.
+func (c *Client) AddEventHandler(fn func(any)) {
+	c.mu.Lock()
+	c.handlers = append(c.handlers, fn)
+	c.mu.Unlock()
+}
+
+func (c *Client) emit(evt any) {
+	c.mu.RLock()
+	hs := make([]func(any), len(c.handlers))
+	copy(hs, c.handlers)
+	c.mu.RUnlock()
+	for _, fn := range hs {
+		fn(evt)
+	}
+}
+
+func (c *Client) Device() *Device {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.device
+}
+
+func (c *Client) LocalSignalIdentity() signal.LocalIdentity {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return signal.LocalIdentity{
+		RegistrationID: c.device.RegistrationID,
+		IdentityKey:    c.device.IdentityKey,
+		SignedPreKeyID: c.device.SignedPreKeyID,
+		SignedPreKey:   c.device.SignedPreKey,
+	}
+}
+
+func (c *Client) IsConnected() bool { return c.connected.Load() }
+
+// Connect starts the persistent connection & auto-reconnect loop in the background.
+func (c *Client) Connect(ctx context.Context) error {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	if c.runCancel != nil {
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	c.runCancel = cancel
+	c.runDone = make(chan struct{})
+	go c.connectionLoop(runCtx, c.runDone)
+	return nil
+}
+
+// Disconnect terminates the active connection and stops auto-reconnect.
+func (c *Client) Disconnect() {
+	c.runMu.Lock()
+	cancel := c.runCancel
+	done := c.runDone
+	c.runCancel = nil
+	c.runDone = nil
+	c.runMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	c.closeCurrentConn()
+	if done != nil {
+		<-done
+	}
+}
+
+// Logout unlinks the device on WhatsApp servers (if connected) and clears local credentials.
+func (c *Client) Logout(ctx context.Context) error {
+	if c.IsConnected() && c.device.IsPaired() {
+		_, _ = c.sendIQ(ctx, waBinary.Node{
+			Tag: "iq",
+			Attrs: waBinary.Attrs{
+				"xmlns": "md",
+				"type":  "set",
+				"to":    types.ServerJID,
+			},
+			Content: []waBinary.Node{{
+				Tag:   "remove-companion-device",
+				Attrs: waBinary.Attrs{"jid": c.device.JID, "reason": "user_initiated"},
+			}},
+		})
+	}
+	c.Disconnect()
+	if err := c.store.ClearDevice(ctx); err != nil {
+		return err
+	}
+	fresh, err := NewFreshDevice()
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.device = fresh
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) connectionLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	backoff := 1 * time.Second
+	const maxBackoff = 60 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		restartImmediate, stopLoop, err := c.runSingleSession(ctx)
+		c.connected.Store(false)
+		c.closeCurrentConn()
+
+		if stopLoop || ctx.Err() != nil {
+			return
+		}
+		if restartImmediate {
+			backoff = 1 * time.Second
+			continue
+		}
+		c.emit(EventDisconnected{Err: err})
+
+		select {
+		case <-time.After(backoff):
+			if backoff < maxBackoff {
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (c *Client) runSingleSession(ctx context.Context) (restartImmediate bool, stopLoop bool, sessionErr error) {
+	raw, err := c.dialer(ctx)
+	if err != nil {
+		return false, false, err
+	}
+
+	c.mu.RLock()
+	noiseKey := c.device.NoiseKey
+	payload := c.device.BuildClientPayload(DefaultWAVersion)
+	routingInfo := c.device.RoutingInfo
+	c.mu.RUnlock()
+
+	nc, err := transport.PerformClientHandshake(ctx, raw, transport.HandshakeConfig{
+		NoiseKey:      noiseKey,
+		ClientPayload: payload,
+		RoutingInfo:   routingInfo,
+		RootCertPub:   c.rootCertPub,
+		Now:           c.nowFn,
+	})
+	if err != nil {
+		_ = raw.Close()
+		return false, false, err
+	}
+
+	c.mu.Lock()
+	c.conn = nc
+	c.mu.Unlock()
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+
+	type exitReason struct {
+		restart bool
+		stop    bool
+		err     error
+	}
+	exitCh := make(chan exitReason, 1)
+	signalExit := func(r exitReason) {
+		select {
+		case exitCh <- r:
+		default:
+		}
+		sessCancel()
+	}
+
+	nc.StartReadLoop(sessCtx, func(node *waBinary.Node) {
+		switch node.Tag {
+		case "success":
+			c.connected.Store(true)
+			go c.onLoginSuccess(sessCtx)
+		case "failure":
+			reason := node.AttrString("reason")
+			if reason == "401" {
+				c.emit(EventLoggedOut{Reason: "401"})
+				signalExit(exitReason{stop: true, err: errors.New("logged out (401)")})
+			} else {
+				signalExit(exitReason{err: fmt.Errorf("login failure: %s", reason)})
+			}
+		case "stream:error":
+			code := node.AttrString("code")
+			if code == "515" {
+				// Expected immediately after QR pairing: reconnect immediately with paired credentials.
+				signalExit(exitReason{restart: true})
+				return
+			}
+			if _, replaced := node.ChildByTag("conflict"); replaced {
+				c.emit(EventStreamReplaced{})
+				signalExit(exitReason{stop: true, err: errors.New("stream replaced")})
+				return
+			}
+			signalExit(exitReason{err: fmt.Errorf("stream error code=%s", code)})
+		case "iq":
+			c.handleIncomingIQ(sessCtx, node)
+		case "message":
+			c.handleIncomingMessageNode(sessCtx, node)
+		case "receipt":
+			c.handleIncomingReceiptNode(sessCtx, node)
+		case "chatstate":
+			c.handleChatStateNode(node)
+		case "ib":
+			c.handleIBNode(sessCtx, node)
+		case "notification":
+			c.handleNotificationNode(sessCtx, node)
+		default:
+			c.emit(EventRawNode{Node: node})
+		}
+	}, func(closeErr error) {
+		signalExit(exitReason{err: closeErr})
+	})
+
+	// Keepalive ticker once connected.
+	go func() {
+		t := time.NewTicker(c.keepaliveInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				if !c.connected.Load() {
+					continue
+				}
+				pctx, pcancel := context.WithTimeout(sessCtx, 15*time.Second)
+				_, err := c.sendIQ(pctx, waBinary.Node{
+					Tag:     "iq",
+					Attrs:   waBinary.Attrs{"type": "get", "xmlns": "w:p", "to": types.ServerJID},
+					Content: []waBinary.Node{{Tag: "ping"}},
+				})
+				pcancel()
+				if err != nil {
+					signalExit(exitReason{err: fmt.Errorf("keepalive failed: %w", err)})
+					return
+				}
+			case <-sessCtx.Done():
+				return
+			}
+		}
+	}()
+
+	res := <-exitCh
+	return res.restart, res.stop, res.err
+}
+
+func (c *Client) onLoginSuccess(ctx context.Context) {
+	if cnt, err := c.GetServerPreKeyCount(ctx); err == nil && cnt < MinPreKeyCount {
+		_ = c.UploadPreKeys(ctx, c.preKeyBatchSize)
+	}
+	c.emit(EventConnected{JID: c.Device().JID})
+}
+
+func (c *Client) handleIncomingIQ(ctx context.Context, node *waBinary.Node) {
+	children := node.Children()
+	if len(children) == 0 {
+		return
+	}
+	switch children[0].Tag {
+	case "pair-device":
+		c.handlePairDevice(ctx, node)
+	case "pair-success":
+		c.handlePairSuccess(ctx, node)
+	case "ping":
+		_ = c.sendNode(ctx, waBinary.Node{
+			Tag:   "iq",
+			Attrs: waBinary.Attrs{"to": types.ServerJID, "id": node.AttrString("id"), "type": "result"},
+		})
+	}
+}
+
+func (c *Client) handleIBNode(ctx context.Context, node *waBinary.Node) {
+	if er, ok := node.ChildByTag("edge_routing"); ok {
+		if ri, ok := er.ChildByTag("routing_info"); ok {
+			if raw := ri.BytesContent(); len(raw) > 0 {
+				c.mu.Lock()
+				c.device.RoutingInfo = raw
+				rec := c.device.ToRecord()
+				c.mu.Unlock()
+				_ = c.store.SaveDevice(ctx, rec)
+			}
+		}
+	}
+}
+
+func (c *Client) handleNotificationNode(ctx context.Context, node *waBinary.Node) {
+	// Acknowledge notifications so server doesn't re-deliver them.
+	_ = c.sendNode(ctx, waBinary.Node{
+		Tag: "ack",
+		Attrs: waBinary.Attrs{
+			"id":    node.AttrString("id"),
+			"to":    node.AttrString("from"),
+			"class": "notification",
+			"type":  node.AttrString("type"),
+		},
+	})
+	if node.AttrString("type") == "encrypt" {
+		if cntNode, ok := node.ChildByTag("count"); ok && cntNode.AttrInt("value") < MinPreKeyCount {
+			go func() { _ = c.UploadPreKeys(ctx, c.preKeyBatchSize) }()
+		}
+	}
+}
+
+func (c *Client) handleChatStateNode(node *waBinary.Node) {
+	chatJID, _ := node.AttrJID("from")
+	senderJID, ok := node.AttrJID("participant")
+	if !ok {
+		senderJID = chatJID
+	}
+	state := "paused"
+	if _, ok := node.ChildByTag("composing"); ok {
+		state = "composing"
+	}
+	c.emit(EventChatPresence{
+		ChatJID:   chatJID.ToNonAD(),
+		SenderJID: senderJID.ToNonAD(),
+		State:     state,
+	})
+}
+
+func (c *Client) handleIncomingReceiptNode(ctx context.Context, node *waBinary.Node) {
+	_ = c.sendNode(ctx, waBinary.Node{
+		Tag: "ack",
+		Attrs: waBinary.Attrs{
+			"id":    node.AttrString("id"),
+			"to":    node.AttrString("from"),
+			"class": "receipt",
+			"type":  node.AttrString("type"),
+		},
+	})
+	chatJID, _ := node.AttrJID("from")
+	senderJID, ok := node.AttrJID("participant")
+	if !ok {
+		senderJID = chatJID
+	}
+	status := "delivered"
+	switch node.AttrString("type") {
+	case "read", "read-self":
+		status = "read"
+	case "played", "played-self":
+		status = "played"
+	}
+	ids := []string{node.AttrString("id")}
+	if listNode, ok := node.ChildByTag("list"); ok {
+		for _, item := range listNode.ChildrenByTag("item") {
+			if id := item.AttrString("id"); id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	c.emit(EventReceipt{
+		ChatJID:    chatJID.ToNonAD(),
+		SenderJID:  senderJID.ToNonAD(),
+		MessageIDs: ids,
+		Status:     status,
+		Timestamp:  node.AttrInt("t"),
+	})
+}
+
+func (c *Client) handleIncomingMessageNode(ctx context.Context, node *waBinary.Node) {
+	if c.onMessageNode != nil {
+		c.onMessageNode(ctx, node)
+		return
+	}
+	c.emit(EventRawNode{Node: node})
+}
+
+func (c *Client) sendNode(ctx context.Context, n waBinary.Node) error {
+	c.mu.RLock()
+	conn := c.conn
+	c.mu.RUnlock()
+	if conn == nil {
+		return transport.ErrConnClosed
+	}
+	return conn.SendNode(ctx, n)
+}
+
+func (c *Client) sendIQ(ctx context.Context, n waBinary.Node) (*waBinary.Node, error) {
+	c.mu.RLock()
+	conn := c.conn
+	c.mu.RUnlock()
+	if conn == nil {
+		return nil, transport.ErrConnClosed
+	}
+	return conn.SendIQ(ctx, n)
+}
+
+func (c *Client) closeCurrentConn() {
+	c.mu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
