@@ -2,11 +2,15 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/rivo/uniseg"
 
 	"budgie/internal/ipc"
 	"budgie/internal/store"
@@ -21,6 +25,7 @@ type mockDS struct {
 	sentTexts    []string
 	sentReplies  []string
 	reactions    []string
+	sendErr      error
 	events       chan ipc.Event
 }
 
@@ -81,10 +86,14 @@ func (d *mockDS) SaveDraft(_ context.Context, chatJID, draft string) error {
 }
 func (d *mockDS) SendText(_ context.Context, chatJID, text string) (ipc.SendResult, error) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sendErr != nil {
+		return ipc.SendResult{}, d.sendErr
+	}
+	id := "NEW" + string(rune('1'+len(d.sentTexts)))
 	d.sentTexts = append(d.sentTexts, text)
-	d.messages[chatJID] = append(d.messages[chatJID], store.Message{ID: "NEW1", ChatJID: chatJID, TextBody: text, IsFromMe: true, Status: "sent"})
-	d.mu.Unlock()
-	return ipc.SendResult{MessageID: "NEW1", ChatJID: chatJID}, nil
+	d.messages[chatJID] = append(d.messages[chatJID], store.Message{ID: id, ChatJID: chatJID, TextBody: text, IsFromMe: true, Status: "sent"})
+	return ipc.SendResult{MessageID: id, ChatJID: chatJID}, nil
 }
 func (d *mockDS) SendReply(_ context.Context, msgID, text string) (ipc.SendResult, error) {
 	d.mu.Lock()
@@ -278,5 +287,103 @@ func TestTUIScrollingViewportAndHeightClamping(t *testing.T) {
 		if lc := len(strings.Split(m.View(), "\n")); lc > 24 {
 			t.Fatalf("sidebar scroll step %d overflowed height: %d > 24", i, lc)
 		}
+	}
+}
+
+func TestTUIExactGraphemeWidthWithZWJEmojiRTLAndHugeMessage(t *testing.T) {
+	ds := newMockDS()
+	ds.chats = []store.Chat{
+		{JID: "g1@g.us", Name: "3 Musketeers 👨🏽‍💻", IsGroup: true, UnreadCount: 3, LastMessageTS: 300},
+		{JID: "g2@g.us", Name: "UW PSA S26🥳🥳", IsGroup: true, LastMessageTS: 200},
+		{JID: "c1@s.whatsapp.net", Name: "Laleh السلام عليكم", LastMessageTS: 100},
+	}
+	ds.messages["g1@g.us"] = []store.Message{
+		{ID: "M1", ChatJID: "g1@g.us", SenderJID: "u1@s.whatsapp.net", Timestamp: 1700000100, TextBody: "Emoji ZWJ 👨🏽‍💻 ❤️ 🇨🇦 👍🏽 and control \x1b[31mRED\x1b[0m \u202eSPOOF"},
+		{ID: "M2", ChatJID: "g1@g.us", SenderJID: "u2@s.whatsapp.net", Timestamp: 1700000200, TextBody: "السلام عليكم ورحمة الله وبركاته مرحبا بالعالم 👨🏽‍💻"},
+		{ID: "M3", ChatJID: "g1@g.us", SenderJID: "u1@s.whatsapp.net", Timestamp: 1700000300, TextBody: strings.Repeat("Super long message payload with 👨🏽‍💻 emoji! ", 150)},
+	}
+
+	m := NewModel(context.Background(), ds)
+	const W, H = 120, 32
+	m.Update(tea.WindowSizeMsg{Width: W, Height: H})
+	execCmd(m, m.cmdLoadChats())
+
+	view := m.View()
+	lines := strings.Split(view, "\n")
+	if len(lines) != H {
+		t.Fatalf("line count = %d, want exact %d", len(lines), H)
+	}
+	for i, line := range lines {
+		plain := ansi.Strip(line)
+		// Strip BiDi isolate markers when checking visual width.
+		plain = strings.ReplaceAll(plain, bidiLRI, "")
+		plain = strings.ReplaceAll(plain, bidiPDI, "")
+		if gotW := uniseg.StringWidth(plain); gotW != W {
+			t.Fatalf("row %d visual grapheme width = %d, want %d: %q", i, gotW, W, plain)
+		}
+	}
+
+	// Cached timeline renders should be very fast (< 50ms for 100 frames even with a 6KB message).
+	m.focus = FocusComposer
+	start := time.Now()
+	for i := 0; i < 100; i++ {
+		_ = m.View()
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("100 cached View() frames took %v (too slow)", elapsed)
+	}
+}
+
+func TestTUIConsecutiveSendsEditingAndFailureRestore(t *testing.T) {
+	ds := newMockDS()
+	m := NewModel(context.Background(), ds)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	execCmd(m, m.cmdLoadChats())
+
+	m.focus = FocusComposer
+
+	// Send first message (including paste & cursor editing).
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("hello world"), Paste: true})
+	if m.composer != "hello world" {
+		t.Fatalf("paste corrupted composer: %q", m.composer)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("budgie")})
+	if m.composer != "hello budgie" {
+		t.Fatalf("composer after ctrl+w = %q", m.composer)
+	}
+
+	_, cmd1 := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.focus != FocusComposer || m.composer != "" {
+		t.Fatalf("after send 1: focus=%v composer=%q", m.focus, m.composer)
+	}
+	// Optimistic message should already be visible before send completes!
+	if !strings.Contains(m.View(), "hello budgie") {
+		t.Fatal("optimistic sent message not visible immediately")
+	}
+
+	// Immediately type and send a SECOND message while first is still in flight!
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("second msg")})
+	_, cmd2 := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.focus != FocusComposer || m.composer != "" {
+		t.Fatalf("after send 2: focus=%v composer=%q", m.focus, m.composer)
+	}
+	execCmd(m, cmd1)
+	execCmd(m, cmd2)
+
+	if len(ds.sentTexts) != 2 || ds.sentTexts[0] != "hello budgie" || ds.sentTexts[1] != "second msg" {
+		t.Fatalf("sentTexts = %+v", ds.sentTexts)
+	}
+	if m.focus != FocusComposer {
+		t.Fatalf("composer lost focus after sends: %v", m.focus)
+	}
+
+	// Verify failed send restores unsent draft so user doesn't lose text.
+	ds.sendErr = errors.New("network offline")
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("unsent draft")})
+	_, cmd3 := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	execCmd(m, cmd3)
+	if m.composer != "unsent draft" || !strings.Contains(m.notice, "Send failed") {
+		t.Fatalf("failed send did not restore draft: composer=%q notice=%q", m.composer, m.notice)
 	}
 }

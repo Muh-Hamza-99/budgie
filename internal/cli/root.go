@@ -146,8 +146,10 @@ func runTUI(ctx context.Context, out *Output, cfg config.Config) int {
 		out.Errorf("budgie tui: %v\n", err)
 		return 1
 	}
+	tctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	ds := tui.NewIPCDataSource(cfg.SocketPath)
-	if err := tui.Run(ctx, ds); err != nil {
+	if err := tui.Run(tctx, ds); err != nil {
 		out.Errorf("budgie tui: %v\n", err)
 		return 1
 	}

@@ -41,11 +41,20 @@ type (
 		err   error
 	}
 	messagesLoadedMsg struct {
-		chatJID      string
-		msgs         []store.Message
-		participants []store.GroupParticipant
-		jumpMsgID    string
-		err          error
+		chatJID          string
+		msgs             []store.Message
+		participants     []store.GroupParticipant
+		hasParticipants  bool
+		jumpMsgID        string
+		snapToBottom     bool
+		err              error
+	}
+	sendFinishedMsg struct {
+		pendingID string
+		chatJID   string
+		msgID     string
+		text      string
+		err       error
 	}
 	statusLoadedMsg struct {
 		status ipc.DaemonStatusResult
@@ -71,13 +80,26 @@ type (
 	}
 )
 
+type timelineLine struct {
+	plain       string // sanitized single-line plain text (for selected-row highlight)
+	styled      string // pre-styled single-line text (for normal rendering)
+	msgIdx      int    // index into Model.messages (-1 for sender header)
+	isBodyLine  bool
+	isFirstBody bool
+}
+
+type lineSpan struct {
+	start int
+	end   int
+}
+
 // Model implements tea.Model for Budgie's 3-pane adaptive WhatsApp TUI.
 type Model struct {
-	ctx        context.Context
-	ds         DataSource
-	copyFn     func(string) error
-	openFn     func(string) error
-	gfxProto   media.GraphicsProto
+	ctx      context.Context
+	ds       DataSource
+	copyFn   func(string) error
+	openFn   func(string) error
+	gfxProto media.GraphicsProto
 
 	width  int
 	height int
@@ -93,17 +115,34 @@ type Model struct {
 	activeChatJID string
 
 	messages       []store.Message
+	pendingMsgs    []store.Message // optimistic sends still in flight
+	pendingSeq     int
 	selectedMsg    int
 	timelineScroll int
 	participants   []store.GroupParticipant
 	typing         map[string]time.Time // chatJID -> expiry
 
-	composer      string
-	replyTarget   *store.Message
-	mentionActive bool
-	mentionQuery  string
-	mentionIdx    int
-	mentionList   []store.GroupParticipant
+	// Cached wrapped timeline lines (rebuilt only when msgGen, activeChatJID, or width changes).
+	msgGen         uint64
+	tlCacheChatJID string
+	tlCacheGen     uint64
+	tlCacheWidth   int
+	tlCacheLines   []timelineLine
+	tlCacheSpans   []lineSpan
+
+	// Coalescing flags so bursts of IPC events don't spawn storms of socket RPCs.
+	chatsLoading bool
+	chatsDirty   bool
+	msgsLoading  bool
+	msgsDirty    bool
+
+	composer       string
+	composerCursor int // rune offset inside m.composer
+	replyTarget    *store.Message
+	mentionActive  bool
+	mentionQuery   string
+	mentionIdx     int
+	mentionList    []store.GroupParticipant
 
 	// Quick-jump overlay state (/ or Ctrl+P).
 	jumpQuery string
@@ -150,10 +189,33 @@ func Run(ctx context.Context, ds DataSource) error {
 
 func (m *Model) Init() tea.Cmd {
 	return tea.Batch(
-		m.cmdLoadChats(),
+		m.requestLoadChats(),
 		m.cmdLoadStatus(),
 		m.cmdSubscribe(),
 	)
+}
+
+func (m *Model) requestLoadChats() tea.Cmd {
+	if m.chatsLoading {
+		m.chatsDirty = true
+		return nil
+	}
+	m.chatsLoading = true
+	m.chatsDirty = false
+	return m.cmdLoadChats()
+}
+
+func (m *Model) requestLoadMessages(chatJID, jumpMsgID string, loadParts bool) tea.Cmd {
+	if chatJID == "" {
+		return nil
+	}
+	if m.msgsLoading && jumpMsgID == "" && !loadParts {
+		m.msgsDirty = true
+		return nil
+	}
+	m.msgsLoading = true
+	m.msgsDirty = false
+	return m.cmdLoadMessagesOpts(chatJID, jumpMsgID, loadParts)
 }
 
 func (m *Model) cmdLoadChats() tea.Cmd {
@@ -171,18 +233,25 @@ func (m *Model) cmdLoadStatus() tea.Cmd {
 }
 
 func (m *Model) cmdLoadMessages(chatJID, jumpMsgID string) tea.Cmd {
+	return m.cmdLoadMessagesOpts(chatJID, jumpMsgID, true)
+}
+
+func (m *Model) cmdLoadMessagesOpts(chatJID, jumpMsgID string, loadParts bool) tea.Cmd {
 	return func() tea.Msg {
 		msgs, err := m.ds.ListMessages(m.ctx, chatJID, 100)
 		var parts []store.GroupParticipant
-		if strings.HasSuffix(chatJID, "@g.us") {
+		hasParts := false
+		if loadParts && strings.HasSuffix(chatJID, "@g.us") {
 			parts, _ = m.ds.ListParticipants(m.ctx, chatJID)
+			hasParts = true
 		}
 		return messagesLoadedMsg{
-			chatJID:      chatJID,
-			msgs:         msgs,
-			participants: parts,
-			jumpMsgID:    jumpMsgID,
-			err:          err,
+			chatJID:         chatJID,
+			msgs:            msgs,
+			participants:    parts,
+			hasParticipants: hasParts,
+			jumpMsgID:       jumpMsgID,
+			err:             err,
 		}
 	}
 }
@@ -233,9 +302,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmd, waitNextEvent(m.subCh))
 
 	case chatsLoadedMsg:
+		m.chatsLoading = false
+		var followUp tea.Cmd
+		if m.chatsDirty {
+			followUp = m.requestLoadChats()
+		}
 		if msg.err != nil {
 			m.notice = "Error loading chats: " + msg.err.Error()
-			return m, nil
+			return m, followUp
 		}
 		prevSelectedJID := ""
 		if m.selectedChat >= 0 && m.selectedChat < len(m.chats) {
@@ -257,26 +331,43 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.selectedChat = 0
 		}
 		if m.activeChatJID == "" && len(m.chats) > 0 {
-			return m, m.openChat(m.chats[0], "")
+			return m, tea.Batch(followUp, m.openChat(m.chats[0], ""))
 		}
-		return m, nil
+		return m, followUp
 
 	case messagesLoadedMsg:
+		m.msgsLoading = false
+		var followUp tea.Cmd
+		if m.msgsDirty {
+			followUp = m.requestLoadMessages(m.activeChatJID, "", false)
+		}
 		if msg.err != nil {
 			m.notice = "Error loading messages: " + msg.err.Error()
-			return m, nil
+			return m, followUp
 		}
 		if msg.chatJID != m.activeChatJID {
-			return m, nil
+			return m, followUp
 		}
+
 		prevMsgID := ""
 		wasAtBottom := len(m.messages) == 0 || m.selectedMsg >= len(m.messages)-1
 		if m.selectedMsg >= 0 && m.selectedMsg < len(m.messages) {
 			prevMsgID = m.messages[m.selectedMsg].ID
 		}
 
-		m.messages = msg.msgs
-		m.participants = msg.participants
+		merged := append([]store.Message(nil), msg.msgs...)
+		// Keep any in-flight optimistic sends visible at the bottom until confirmed.
+		for _, pm := range m.pendingMsgs {
+			if pm.ChatJID == m.activeChatJID {
+				merged = append(merged, pm)
+			}
+		}
+		m.messages = merged
+		if msg.hasParticipants {
+			m.participants = msg.participants
+		}
+		m.msgGen++
+
 		if msg.jumpMsgID != "" {
 			for i, mm := range m.messages {
 				if mm.ID == msg.jumpMsgID {
@@ -284,8 +375,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
-		} else if !wasAtBottom && prevMsgID != "" {
-			// Keep user's scrolled-up position anchored on background refreshes.
+		} else if msg.snapToBottom || wasAtBottom {
+			if len(m.messages) > 0 {
+				m.selectedMsg = len(m.messages) - 1
+			} else {
+				m.selectedMsg = 0
+				m.timelineScroll = 0
+			}
+		} else if prevMsgID != "" {
 			found := false
 			for i, mm := range m.messages {
 				if mm.ID == prevMsgID {
@@ -297,13 +394,82 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !found && len(m.messages) > 0 {
 				m.selectedMsg = min(m.selectedMsg, len(m.messages)-1)
 			}
-		} else if len(m.messages) > 0 {
-			m.selectedMsg = len(m.messages) - 1
-		} else {
-			m.selectedMsg = 0
-			m.timelineScroll = 0
 		}
-		return m, nil
+		return m, followUp
+
+	case sendFinishedMsg:
+		// Remove matching pending bubble from pendingMsgs.
+		filtered := m.pendingMsgs[:0]
+		for _, pm := range m.pendingMsgs {
+			if pm.ID != msg.pendingID {
+				filtered = append(filtered, pm)
+			}
+		}
+		m.pendingMsgs = filtered
+
+		if msg.err != nil {
+			m.notice = "Send failed: " + msg.err.Error()
+			// Remove failed optimistic bubble from visible messages.
+			if msg.chatJID == m.activeChatJID {
+				kept := m.messages[:0]
+				for _, mm := range m.messages {
+					if mm.ID != msg.pendingID {
+						kept = append(kept, mm)
+					}
+				}
+				m.messages = kept
+				if m.selectedMsg >= len(m.messages) && len(m.messages) > 0 {
+					m.selectedMsg = len(m.messages) - 1
+				}
+				m.msgGen++
+				// Restore draft if user hasn't started typing a new message.
+				if m.composer == "" {
+					m.setComposer(msg.text)
+				}
+			}
+			return m, nil
+		}
+
+		// Update optimistic message in-place immediately (or drop if already loaded by IPC).
+		if msg.chatJID == m.activeChatJID {
+			alreadyLoaded := false
+			if msg.msgID != "" {
+				for _, mm := range m.messages {
+					if mm.ID == msg.msgID {
+						alreadyLoaded = true
+						break
+					}
+				}
+			}
+			if alreadyLoaded {
+				kept := m.messages[:0]
+				for _, mm := range m.messages {
+					if mm.ID != msg.pendingID {
+						kept = append(kept, mm)
+					}
+				}
+				m.messages = kept
+			} else {
+				for i := range m.messages {
+					if m.messages[i].ID == msg.pendingID {
+						if msg.msgID != "" {
+							m.messages[i].ID = msg.msgID
+						}
+						m.messages[i].Status = "sent"
+						break
+					}
+				}
+			}
+			if m.selectedMsg >= len(m.messages) && len(m.messages) > 0 {
+				m.selectedMsg = len(m.messages) - 1
+			}
+			m.msgGen++
+			m.notice = ""
+		}
+		return m, tea.Batch(
+			m.requestLoadMessages(m.activeChatJID, "", false),
+			m.requestLoadChats(),
+		)
 
 	case searchResultsMsg:
 		if msg.query != m.searchQuery {
@@ -332,7 +498,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.openFn != nil {
 			_ = m.openFn(msg.path)
 		}
-		return m, m.cmdLoadMessages(m.activeChatJID, "")
+		return m, m.requestLoadMessages(m.activeChatJID, "", false)
 
 	case actionNoticeMsg:
 		m.notice = msg.text
@@ -362,15 +528,22 @@ func (m *Model) handleIPCEvent(evt ipc.Event) tea.Cmd {
 		return nil
 	case "message":
 		delete(m.typing, evt.ChatJID)
-		cmds := []tea.Cmd{m.cmdLoadChats()}
+		cmds := []tea.Cmd{m.requestLoadChats()}
 		if evt.ChatJID == m.activeChatJID {
-			cmds = append(cmds, m.cmdLoadMessages(m.activeChatJID, ""))
+			cmds = append(cmds, m.requestLoadMessages(m.activeChatJID, "", false))
 		}
 		return tea.Batch(cmds...)
-	case "receipt", "chat_update":
-		cmds := []tea.Cmd{m.cmdLoadChats()}
+	case "receipt":
+		// Only refresh active chat timeline when a receipt targets the open chat;
+		// avoid hammering ListChats(200) on every ack/delivery tick!
 		if evt.ChatJID == "" || evt.ChatJID == m.activeChatJID {
-			cmds = append(cmds, m.cmdLoadMessages(m.activeChatJID, ""))
+			return m.requestLoadMessages(m.activeChatJID, "", false)
+		}
+		return nil
+	case "chat_update":
+		cmds := []tea.Cmd{m.requestLoadChats()}
+		if evt.ChatJID == "" || evt.ChatJID == m.activeChatJID {
+			cmds = append(cmds, m.requestLoadMessages(m.activeChatJID, "", false))
 		}
 		return tea.Batch(cmds...)
 	}
@@ -519,6 +692,7 @@ func (m *Model) handleTimelineKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.inlinePreview = ""
 	case "g":
 		m.selectedMsg = 0
+		m.timelineScroll = 0
 		m.inlinePreview = ""
 	case "G":
 		if len(m.messages) > 0 {
@@ -532,11 +706,13 @@ func (m *Model) handleTimelineKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "l", "right", "i", "enter":
 		m.focus = FocusComposer
+		m.clampComposerCursor()
 	case "r":
 		if cur := m.currentMessage(); cur != nil {
 			cp := *cur
 			m.replyTarget = &cp
 			m.focus = FocusComposer
+			m.clampComposerCursor()
 		}
 	case "e":
 		if m.currentMessage() != nil {
@@ -565,6 +741,37 @@ func (m *Model) handleTimelineKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m *Model) setComposer(s string) {
+	m.composer = s
+	m.composerCursor = len([]rune(s))
+}
+
+func (m *Model) clampComposerCursor() {
+	n := len([]rune(m.composer))
+	if m.composerCursor < 0 {
+		m.composerCursor = 0
+	}
+	if m.composerCursor > n {
+		m.composerCursor = n
+	}
+}
+
+func (m *Model) insertComposerRunes(ins []rune) {
+	if len(ins) == 0 {
+		return
+	}
+	r := []rune(m.composer)
+	m.clampComposerCursor()
+	cur := m.composerCursor
+	next := make([]rune, 0, len(r)+len(ins))
+	next = append(next, r[:cur]...)
+	next = append(next, ins...)
+	next = append(next, r[cur:]...)
+	m.composer = string(next)
+	m.composerCursor = cur + len(ins)
+	m.updateMentionState()
 }
 
 func (m *Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -600,9 +807,8 @@ func (m *Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.focus = FocusTimeline
 		return m, nil
-	case "alt+enter":
-		m.composer += "\n"
-		m.updateMentionState()
+	case "alt+enter", "shift+enter", "ctrl+j":
+		m.insertComposerRunes([]rune{'\n'})
 		return m, nil
 	case "enter":
 		text := strings.TrimSpace(m.composer)
@@ -611,32 +817,112 @@ func (m *Model) handleComposerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		chatJID := m.activeChatJID
 		reply := m.replyTarget
-		m.composer = ""
+
+		// Optimistically append message immediately so UI is instant and never freezes.
+		m.pendingSeq++
+		pendingID := fmt.Sprintf("pending-%d", m.pendingSeq)
+		optMsg := store.Message{
+			ID:        pendingID,
+			ChatJID:   chatJID,
+			Timestamp: time.Now().Unix(),
+			TextBody:  text,
+			IsFromMe:  true,
+			Status:    "sending",
+		}
+		if reply != nil {
+			optMsg.ReplyToID = reply.ID
+			optMsg.ReplyToSender = reply.SenderJID
+			optMsg.ReplyToPreview = reply.TextBody
+		}
+		m.pendingMsgs = append(m.pendingMsgs, optMsg)
+		m.messages = append(m.messages, optMsg)
+		m.selectedMsg = len(m.messages) - 1
+		m.msgGen++
+
+		m.setComposer("")
 		m.replyTarget = nil
 		m.mentionActive = false
+		m.notice = ""
+
 		return m, func() tea.Msg {
+			var res ipc.SendResult
 			var err error
 			if reply != nil {
-				_, err = m.ds.SendReply(m.ctx, reply.ID, text)
+				res, err = m.ds.SendReply(m.ctx, reply.ID, text)
 			} else {
-				_, err = m.ds.SendText(m.ctx, chatJID, text)
+				res, err = m.ds.SendText(m.ctx, chatJID, text)
 			}
-			if err != nil {
-				return actionNoticeMsg{text: "Send failed: " + err.Error()}
+			return sendFinishedMsg{
+				pendingID: pendingID,
+				chatJID:   chatJID,
+				msgID:     res.MessageID,
+				text:      text,
+				err:       err,
 			}
-			msgs, _ := m.ds.ListMessages(m.ctx, chatJID, 100)
-			return messagesLoadedMsg{chatJID: chatJID, msgs: msgs}
 		}
-	case "backspace":
-		if r := []rune(m.composer); len(r) > 0 {
-			m.composer = string(r[:len(r)-1])
+	case "backspace", "ctrl+h":
+		r := []rune(m.composer)
+		m.clampComposerCursor()
+		if m.composerCursor > 0 {
+			cur := m.composerCursor
+			m.composer = string(append(r[:cur-1], r[cur:]...))
+			m.composerCursor = cur - 1
 			m.updateMentionState()
 		}
 		return m, nil
-	default:
-		if msg.Type == tea.KeyRunes || k == " " {
-			m.composer += msg.String()
+	case "delete":
+		r := []rune(m.composer)
+		m.clampComposerCursor()
+		if m.composerCursor < len(r) {
+			cur := m.composerCursor
+			m.composer = string(append(r[:cur], r[cur+1:]...))
 			m.updateMentionState()
+		}
+		return m, nil
+	case "left":
+		m.clampComposerCursor()
+		if m.composerCursor > 0 {
+			m.composerCursor--
+		}
+		return m, nil
+	case "right":
+		r := []rune(m.composer)
+		m.clampComposerCursor()
+		if m.composerCursor < len(r) {
+			m.composerCursor++
+		}
+		return m, nil
+	case "home", "ctrl+a":
+		m.composerCursor = 0
+		return m, nil
+	case "end", "ctrl+e":
+		m.composerCursor = len([]rune(m.composer))
+		return m, nil
+	case "ctrl+u":
+		m.setComposer("")
+		m.mentionActive = false
+		return m, nil
+	case "ctrl+w":
+		r := []rune(m.composer)
+		m.clampComposerCursor()
+		end := m.composerCursor
+		start := end
+		for start > 0 && (r[start-1] == ' ' || r[start-1] == '\n') {
+			start--
+		}
+		for start > 0 && r[start-1] != ' ' && r[start-1] != '\n' {
+			start--
+		}
+		m.composer = string(append(r[:start], r[end:]...))
+		m.composerCursor = start
+		m.updateMentionState()
+		return m, nil
+	default:
+		if msg.Type == tea.KeySpace {
+			m.insertComposerRunes([]rune{' '})
+		} else if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+			// Use msg.Runes directly so bracketed paste doesn't wrap text in "[...]".
+			m.insertComposerRunes(msg.Runes)
 		}
 	}
 	return m, nil
@@ -670,14 +956,17 @@ func (m *Model) handleQuickJumpKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.sidebarOverlay = false
 			return m, m.openChat(chosen, "")
 		}
-	case "backspace":
+	case "backspace", "ctrl+h":
 		if r := []rune(m.jumpQuery); len(r) > 0 {
 			m.jumpQuery = string(r[:len(r)-1])
 			m.jumpIdx = 0
 		}
 	default:
-		if msg.Type == tea.KeyRunes || msg.String() == " " {
-			m.jumpQuery += msg.String()
+		if msg.Type == tea.KeySpace {
+			m.jumpQuery += " "
+			m.jumpIdx = 0
+		} else if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+			m.jumpQuery += string(msg.Runes)
 			m.jumpIdx = 0
 		}
 	}
@@ -716,13 +1005,15 @@ func (m *Model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.openChat(targetChat, hit.MessageID)
 		}
 		return m, nil
-	case "backspace":
+	case "backspace", "ctrl+h":
 		if r := []rune(m.searchQuery); len(r) > 0 {
 			m.searchQuery = string(r[:len(r)-1])
 		}
 	default:
-		if msg.Type == tea.KeyRunes || msg.String() == " " {
-			m.searchQuery += msg.String()
+		if msg.Type == tea.KeySpace {
+			m.searchQuery += " "
+		} else if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+			m.searchQuery += string(msg.Runes)
 		} else {
 			return m, nil
 		}
@@ -785,12 +1076,13 @@ func (m *Model) openChat(c store.Chat, jumpMsgID string) tea.Cmd {
 	m.messages = nil
 	m.selectedMsg = 0
 	m.timelineScroll = 0
-	m.composer = c.DraftText
+	m.msgGen++
+	m.setComposer(c.DraftText)
 	m.replyTarget = nil
 	m.mentionActive = false
 	m.inlinePreview = ""
 
-	cmds := []tea.Cmd{m.cmdLoadMessages(c.JID, jumpMsgID)}
+	cmds := []tea.Cmd{m.requestLoadMessages(c.JID, jumpMsgID, true)}
 	if prevJID != "" && prevJID != c.JID {
 		cmds = append(cmds, func() tea.Msg {
 			_ = m.ds.SaveDraft(m.ctx, prevJID, prevDraft)
@@ -891,7 +1183,7 @@ func (m *Model) acceptMention() {
 	if label == "" {
 		label = p.ParticipantJID
 	}
-	m.composer = m.composer[:atIdx] + "@" + label + " "
+	m.setComposer(m.composer[:atIdx] + "@" + label + " ")
 	m.mentionActive = false
 }
 
@@ -911,6 +1203,8 @@ func (m *Model) isTyping(chatJID string) bool {
 
 func formatTicks(status string) string {
 	switch status {
+	case "sending":
+		return "…"
 	case "read":
 		return "✓✓"
 	case "delivered":

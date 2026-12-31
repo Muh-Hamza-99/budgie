@@ -6,17 +6,16 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
+	"github.com/rivo/uniseg"
 
 	"budgie/internal/media"
 )
 
 var (
-	styleHeader      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Background(lipgloss.Color("236")).Padding(0, 1)
-	styleFooter      = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Background(lipgloss.Color("235")).Padding(0, 1)
-	stylePane        = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240"))
-	stylePaneFocused = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("42"))
-	styleSelectedRow = lipgloss.NewStyle().Background(lipgloss.Color("237")).Foreground(lipgloss.Color("15")).Bold(true)
+	styleHeaderBG    = "\x1b[1;38;5;15;48;5;236m"
+	styleFooterBG    = "\x1b[38;5;245;48;5;235m"
+	styleSelectedBG  = "\x1b[1;38;5;15;48;5;237m"
+	styleReplyBG     = "\x1b[38;5;222;48;5;236m"
 	styleUnreadBadge = lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Bold(true)
 	styleDim         = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	styleSenderMe    = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
@@ -25,7 +24,6 @@ var (
 	styleMediaChip   = lipgloss.NewStyle().Foreground(lipgloss.Color("117")).Italic(true)
 	styleOverlayBox  = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("42")).Padding(1, 2)
 	styleReadTicks   = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
-	styleReplyBanner = lipgloss.NewStyle().Foreground(lipgloss.Color("222")).Background(lipgloss.Color("236")).Padding(0, 1)
 )
 
 func (m *Model) View() string {
@@ -37,29 +35,66 @@ func (m *Model) View() string {
 	footer := m.renderFooter()
 	bodyH := max(6, m.height-2)
 
-	var body string
+	var bodyLines []string
 	if m.overlay != OverlayNone {
-		body = m.renderOverlay(bodyH)
+		bodyLines = strings.Split(m.renderOverlay(bodyH), "\n")
 	} else {
 		narrow := m.width < NarrowThreshold
 		if narrow && m.sidebarOverlay {
-			body = m.renderSidebar(max(10, m.width-2), max(2, bodyH-2))
+			bodyLines = m.renderSidebarLines(max(10, m.width-2), max(2, bodyH-2))
 		} else if narrow {
-			body = m.renderMainColumn(m.width, bodyH)
+			bodyLines = m.renderMainColumnLines(m.width, bodyH)
 		} else {
 			sideW := max(24, int(float64(m.width)*0.28))
 			if sideW > m.width-30 {
 				sideW = max(16, m.width/3)
 			}
 			mainW := max(20, m.width-sideW)
-			sb := m.renderSidebar(max(10, sideW-2), max(2, bodyH-2))
-			mc := m.renderMainColumn(mainW, bodyH)
-			body = lipgloss.JoinHorizontal(lipgloss.Top, sb, mc)
+			sb := m.renderSidebarLines(max(10, sideW-2), max(2, bodyH-2))
+			mc := m.renderMainColumnLines(mainW, bodyH)
+			bodyLines = make([]string, bodyH)
+			for i := 0; i < bodyH; i++ {
+				var sl, ml string
+				if i < len(sb) {
+					sl = sb[i]
+				}
+				if i < len(mc) {
+					ml = mc[i]
+				}
+				bodyLines[i] = sl + ml
+			}
 		}
 	}
 
-	out := lipgloss.JoinVertical(lipgloss.Left, header, body, footer)
-	return clampTotalLines(out, m.height)
+	all := make([]string, 0, m.height)
+	all = append(all, header)
+	for i := 0; i < bodyH; i++ {
+		if i < len(bodyLines) {
+			all = append(all, bodyLines[i])
+		} else {
+			all = append(all, "")
+		}
+	}
+	all = append(all, footer)
+	if len(all) > m.height {
+		all = all[:m.height]
+	}
+	return strings.Join(all, "\n")
+}
+
+func renderFullWidthBar(bgANSI, text string, width int) string {
+	inner := max(1, width-2)
+	clean := trimCells(sanitizeSingleLine(text), inner)
+	visW := uniseg.StringWidth(clean)
+	padRight := max(0, width-1-visW)
+	return bgANSI + " " + isolateIfRTL(clean) + strings.Repeat(" ", padRight) + ansiReset
+}
+
+func renderSelectedRow(text string, innerW int) string {
+	clean := trimCells(sanitizeSingleLine(text), innerW)
+	visW := uniseg.StringWidth(clean)
+	padRight := max(0, innerW-visW)
+	return styleSelectedBG + isolateIfRTL(clean) + strings.Repeat(" ", padRight) + ansiReset
 }
 
 func (m *Model) renderHeader() string {
@@ -79,8 +114,11 @@ func (m *Model) renderHeader() string {
 	if m.activeChatJID != "" && m.isTyping(m.activeChatJID) {
 		typing = "  (typing…)"
 	}
-	line := trimCells(fmt.Sprintf("Budgie  %s  │  %s%s", connBadge, title, typing), max(10, m.width-2))
-	return styleHeader.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(line)
+	sending := ""
+	if len(m.pendingMsgs) > 0 {
+		sending = "  [sending…]"
+	}
+	return renderFullWidthBar(styleHeaderBG, fmt.Sprintf("Budgie  %s  │  %s%s%s", connBadge, title, typing, sending), m.width)
 }
 
 func (m *Model) renderFooter() string {
@@ -88,10 +126,10 @@ func (m *Model) renderFooter() string {
 	if m.notice != "" {
 		hint = m.notice + "  │  " + hint
 	}
-	return styleFooter.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(trimCells(hint, max(10, m.width-2)))
+	return renderFullWidthBar(styleFooterBG, hint, m.width)
 }
 
-func (m *Model) renderSidebar(innerW, innerH int) string {
+func (m *Model) renderSidebarLines(innerW, innerH int) []string {
 	maxRows := max(1, innerH-1)
 	if m.selectedChat < m.sidebarScroll {
 		m.sidebarScroll = m.selectedChat
@@ -108,7 +146,7 @@ func (m *Model) renderSidebar(innerW, innerH int) string {
 
 	title := fmt.Sprintf("Chats (%d)", len(m.chats))
 	lines := make([]string, 0, innerH)
-	lines = append(lines, lipgloss.NewStyle().Bold(true).Render(trimCells(title, innerW)))
+	lines = append(lines, "\x1b[1m"+trimCells(title, innerW)+ansiReset)
 
 	for i := m.sidebarScroll; i < len(m.chats) && len(lines) < innerH; i++ {
 		c := m.chats[i]
@@ -134,36 +172,26 @@ func (m *Model) renderSidebar(innerW, innerH int) string {
 			badgeStyled = " " + styleUnreadBadge.Render(fmt.Sprintf("(%d)", c.UnreadCount))
 		}
 
-		// Compute exact visual cell budget so row NEVER wraps onto a second line.
-		nameBudget := max(4, innerW-2-ansi.StringWidth(badgePlain))
+		// Compute exact grapheme-cluster cell budget so emojis/ZWJ/RTL never overflow or drift.
+		nameBudget := max(4, innerW-2-uniseg.StringWidth(badgePlain))
 		cleanName := sanitizeSingleLine(name)
 		truncName := trimCells(cleanName, nameBudget)
 
 		var row string
 		if i == m.selectedChat {
-			row = styleSelectedRow.Width(innerW).MaxWidth(innerW).MaxHeight(1).Render(
-				trimCells(prefix+" "+truncName+badgePlain, innerW),
-			)
+			row = renderSelectedRow(prefix+" "+truncName+badgePlain, innerW)
 		} else {
-			row = ansi.Truncate(prefix+" "+truncName+badgeStyled, innerW, "…")
+			row = prefix + " " + isolateIfRTL(truncName) + badgeStyled
 		}
 		lines = append(lines, row)
 	}
 	if len(m.chats) == 0 {
 		lines = append(lines, styleDim.Render(trimCells("No chats yet", innerW)))
 	}
-	for len(lines) < innerH {
-		lines = append(lines, "")
-	}
-
-	box := stylePane
-	if m.focus == FocusSidebar {
-		box = stylePaneFocused
-	}
-	return box.Width(innerW).MaxWidth(innerW + 2).Height(innerH).MaxHeight(innerH + 2).Render(strings.Join(lines[:innerH], "\n"))
+	return renderBoxLines(lines, innerW, innerH, m.focus == FocusSidebar)
 }
 
-func (m *Model) renderMainColumn(totalW, totalH int) string {
+func (m *Model) renderMainColumnLines(totalW, totalH int) []string {
 	composerH := 5
 	if m.replyTarget != nil {
 		composerH++
@@ -175,31 +203,36 @@ func (m *Model) renderMainColumn(totalW, totalH int) string {
 		composerH = max(3, totalH-4)
 	}
 	timelineH := max(4, totalH-composerH)
-	tl := m.renderTimeline(max(10, totalW-2), max(2, timelineH-2))
-	cp := m.renderComposer(max(10, totalW-2), max(1, composerH-2))
-	return lipgloss.JoinVertical(lipgloss.Left, tl, cp)
+	tl := m.renderTimelineLines(max(10, totalW-2), max(2, timelineH-2))
+	cp := m.renderComposerLines(max(10, totalW-2), max(1, composerH-2))
+	out := make([]string, 0, len(tl)+len(cp))
+	out = append(out, tl...)
+	out = append(out, cp...)
+	return out
 }
 
-func (m *Model) renderTimeline(innerW, innerH int) string {
-	box := stylePane
-	if m.focus == FocusTimeline {
-		box = stylePaneFocused
+// ensureTimelineCache builds pre-wrapped, pre-styled timeline lines only when the
+// message list, active chat, or pane width changes — keeping keypress renders O(viewport).
+func (m *Model) ensureTimelineCache(innerW int) {
+	if m.tlCacheChatJID == m.activeChatJID && m.tlCacheGen == m.msgGen && m.tlCacheWidth == innerW {
+		return
 	}
+	m.tlCacheChatJID = m.activeChatJID
+	m.tlCacheGen = m.msgGen
+	m.tlCacheWidth = innerW
+
 	if len(m.messages) == 0 {
-		return box.Width(innerW).MaxWidth(innerW + 2).Height(innerH).MaxHeight(innerH + 2).Render(
-			styleDim.Render(trimCells("No messages in this chat.", innerW)),
-		)
+		m.tlCacheLines = nil
+		m.tlCacheSpans = nil
+		return
 	}
 
-	type lineSpan struct {
-		start int
-		end   int
-	}
-	var allLines []string
+	allLines := make([]timelineLine, 0, len(m.messages)*3)
 	spans := make([]lineSpan, len(m.messages))
 	var lastSender string
-
+	chat := m.activeChat()
 	bodyW := max(10, innerW-3)
+
 	for i, msg := range m.messages {
 		spans[i].start = len(allLines)
 
@@ -210,15 +243,18 @@ func (m *Model) renderTimeline(innerW, innerH int) string {
 		if senderKey != lastSender {
 			ts := time.Unix(msg.Timestamp, 0).Format("15:04")
 			if msg.IsFromMe {
-				hdr := styleSenderMe.Render("You") + " " + styleDim.Render(ts)
-				allLines = append(allLines, ansi.Truncate(hdr, innerW, "…"))
+				plain := trimCells("You "+ts, innerW)
+				styled := styleSenderMe.Render("You") + " " + styleDim.Render(ts)
+				allLines = append(allLines, timelineLine{plain: plain, styled: styled, msgIdx: -1})
 			} else {
 				label := msg.SenderJID
-				if !m.activeChat().IsGroup && m.activeChat().Name != "" {
-					label = m.activeChat().Name
+				if !chat.IsGroup && chat.Name != "" {
+					label = chat.Name
 				}
-				hdr := styleSenderOther.Render(trimCells(sanitizeSingleLine(label), max(6, innerW-8))) + " " + styleDim.Render(ts)
-				allLines = append(allLines, ansi.Truncate(hdr, innerW, "…"))
+				cleanLabel := trimCells(sanitizeSingleLine(label), max(6, innerW-8))
+				plain := cleanLabel + " " + ts
+				styled := styleSenderOther.Render(isolateIfRTL(cleanLabel)) + " " + styleDim.Render(ts)
+				allLines = append(allLines, timelineLine{plain: plain, styled: styled, msgIdx: -1})
 			}
 			lastSender = senderKey
 		}
@@ -228,64 +264,92 @@ func (m *Model) renderTimeline(innerW, innerH int) string {
 			if q == "" {
 				q = msg.ReplyToID
 			}
-			quoteLine := "  │ ↪ " + trimCells(sanitizeSingleLine(q), max(6, innerW-8))
-			allLines = append(allLines, styleQuote.Render(quoteLine))
+			cleanQ := trimCells(sanitizeSingleLine(q), max(6, innerW-8))
+			quotePlain := "  │ ↪ " + cleanQ
+			allLines = append(allLines, timelineLine{
+				plain:  quotePlain,
+				styled: styleQuote.Render("  │ ↪ " + isolateIfRTL(cleanQ)),
+				msgIdx: -1,
+			})
 		}
 
-		var contentLines []string
+		type bodyEntry struct {
+			plain  string
+			styled string
+		}
+		var body []bodyEntry
 		if msg.MediaType != "" {
-			chip := media.FormatMediaChip(msg.MediaType, msg.MediaSize, msg.MediaPath != "")
-			contentLines = append(contentLines, styleMediaChip.Render(trimCells(chip, bodyW)))
+			chip := trimCells(sanitizeSingleLine(media.FormatMediaChip(msg.MediaType, msg.MediaSize, msg.MediaPath != "")), bodyW)
+			body = append(body, bodyEntry{plain: chip, styled: styleMediaChip.Render(chip)})
 		}
 		if msg.TextBody != "" {
 			wrapped := wrapToCellWidth(msg.TextBody, bodyW)
-			contentLines = append(contentLines, wrapped...)
+			for _, wl := range wrapped {
+				body = append(body, bodyEntry{plain: wl, styled: isolateIfRTL(wl)})
+			}
 		}
-		if len(contentLines) == 0 {
-			contentLines = append(contentLines, styleDim.Render("(empty)"))
+		if len(body) == 0 {
+			body = append(body, bodyEntry{plain: "(empty)", styled: styleDim.Render("(empty)")})
 		}
 
 		// Append ticks and reaction summary on the final line of this message.
-		suffix := ""
+		suffixPlain := ""
+		suffixStyled := ""
 		if msg.IsFromMe {
 			ticks := formatTicks(msg.Status)
+			suffixPlain += " " + ticks
 			if msg.Status == "read" {
-				suffix += " " + styleReadTicks.Render(ticks)
+				suffixStyled += " " + styleReadTicks.Render(ticks)
 			} else {
-				suffix += " " + styleDim.Render(ticks)
+				suffixStyled += " " + styleDim.Render(ticks)
 			}
 		}
 		if rx := formatReactionSummary(msg.Reactions); rx != "" {
-			suffix += "  [" + rx + "]"
+			cleanRx := sanitizeSingleLine(rx)
+			suffixPlain += "  [" + cleanRx + "]"
+			suffixStyled += "  [" + cleanRx + "]"
 		}
-		if suffix != "" {
-			last := len(contentLines) - 1
-			if ansi.StringWidth(contentLines[last])+ansi.StringWidth(suffix) <= bodyW {
-				contentLines[last] += suffix
+		if suffixPlain != "" {
+			last := len(body) - 1
+			if uniseg.StringWidth(body[last].plain)+uniseg.StringWidth(suffixPlain) <= bodyW {
+				body[last].plain += suffixPlain
+				body[last].styled += suffixStyled
 			} else {
-				contentLines = append(contentLines, strings.TrimLeft(suffix, " "))
+				tp := strings.TrimLeft(suffixPlain, " ")
+				ts := strings.TrimLeft(suffixStyled, " ")
+				body = append(body, bodyEntry{plain: tp, styled: ts})
 			}
 		}
 
-		isSelected := i == m.selectedMsg && m.focus == FocusTimeline
-		for li, cl := range contentLines {
-			prefix := "  "
-			if isSelected && li == 0 {
-				prefix = "▸ "
-			}
-			full := ansi.Truncate(prefix+cl, innerW, "…")
-			if isSelected {
-				// Strip inner ANSI when highlighting so selected row renders cleanly on 1 line.
-				plain := ansi.Strip(prefix + cl)
-				full = styleSelectedRow.Width(innerW).MaxWidth(innerW).MaxHeight(1).Render(trimCells(plain, innerW))
-			}
-			allLines = append(allLines, full)
+		for li, be := range body {
+			allLines = append(allLines, timelineLine{
+				plain:       be.plain,
+				styled:      be.styled,
+				msgIdx:      i,
+				isBodyLine:  true,
+				isFirstBody: li == 0,
+			})
 		}
 
 		spans[i].end = len(allLines) - 1
 	}
 
-	// Keep selected message cleanly inside [timelineScroll, timelineScroll+innerH).
+	m.tlCacheLines = allLines
+	m.tlCacheSpans = spans
+}
+
+func (m *Model) renderTimelineLines(innerW, innerH int) []string {
+	if len(m.messages) == 0 {
+		return renderBoxLines([]string{styleDim.Render(trimCells("No messages in this chat.", innerW))}, innerW, innerH, m.focus == FocusTimeline)
+	}
+
+	m.ensureTimelineCache(innerW)
+	allLines := m.tlCacheLines
+	spans := m.tlCacheSpans
+	if len(allLines) == 0 || len(spans) == 0 {
+		return renderBoxLines([]string{styleDim.Render(trimCells("No messages in this chat.", innerW))}, innerW, innerH, m.focus == FocusTimeline)
+	}
+
 	sel := m.selectedMsg
 	if sel < 0 {
 		sel = 0
@@ -295,11 +359,21 @@ func (m *Model) renderTimeline(innerW, innerH int) string {
 	}
 	span := spans[sel]
 
-	if span.start < m.timelineScroll {
-		m.timelineScroll = span.start
-	}
-	if span.end >= m.timelineScroll+innerH {
-		m.timelineScroll = span.end - innerH + 1
+	// Keep selected message cleanly inside [timelineScroll, timelineScroll+innerH).
+	// If a single message is taller than innerH, show its start (or bottom if it's the last message).
+	if span.end-span.start+1 > innerH {
+		if sel == len(spans)-1 {
+			m.timelineScroll = span.end - innerH + 1
+		} else if m.timelineScroll < span.start || m.timelineScroll > span.end {
+			m.timelineScroll = span.start
+		}
+	} else {
+		if span.start < m.timelineScroll {
+			m.timelineScroll = span.start
+		}
+		if span.end >= m.timelineScroll+innerH {
+			m.timelineScroll = span.end - innerH + 1
+		}
 	}
 	if maxScroll := max(0, len(allLines)-innerH); m.timelineScroll > maxScroll {
 		m.timelineScroll = maxScroll
@@ -310,19 +384,31 @@ func (m *Model) renderTimeline(innerW, innerH int) string {
 
 	end := min(len(allLines), m.timelineScroll+innerH)
 	visible := make([]string, 0, innerH)
-	visible = append(visible, allLines[m.timelineScroll:end]...)
-	for len(visible) < innerH {
-		visible = append(visible, "")
+	highlightSel := m.focus == FocusTimeline
+	for idx := m.timelineScroll; idx < end; idx++ {
+		tl := allLines[idx]
+		if !tl.isBodyLine {
+			visible = append(visible, tl.styled)
+			continue
+		}
+		if highlightSel && tl.msgIdx == sel {
+			prefix := "  "
+			if tl.isFirstBody {
+				prefix = "▸ "
+			}
+			visible = append(visible, renderSelectedRow(prefix+tl.plain, innerW))
+		} else {
+			visible = append(visible, "  "+tl.styled)
+		}
 	}
-
-	return box.Width(innerW).MaxWidth(innerW + 2).Height(innerH).MaxHeight(innerH + 2).Render(strings.Join(visible[:innerH], "\n"))
+	return renderBoxLines(visible, innerW, innerH, m.focus == FocusTimeline)
 }
 
-func (m *Model) renderComposer(innerW, innerH int) string {
-	var parts []string
+func (m *Model) renderComposerLines(innerW, innerH int) []string {
+	parts := make([]string, 0, innerH)
 	if m.replyTarget != nil {
 		banner := fmt.Sprintf("Replying to %s: %s  [Esc]", sanitizeSingleLine(m.replyTarget.SenderJID), sanitizeSingleLine(m.replyTarget.TextBody))
-		parts = append(parts, styleReplyBanner.Width(innerW).MaxWidth(innerW).MaxHeight(1).Render(trimCells(banner, max(6, innerW-2))))
+		parts = append(parts, renderFullWidthBar(styleReplyBG, banner, innerW))
 	}
 	if m.mentionActive && len(m.mentionList) > 0 {
 		limit := min(4, len(m.mentionList))
@@ -330,42 +416,37 @@ func (m *Model) renderComposer(innerW, innerH int) string {
 			p := m.mentionList[i]
 			row := trimCells("@"+sanitizeSingleLine(p.DisplayName), max(6, innerW-2))
 			if i == m.mentionIdx {
-				row = styleSelectedRow.Width(innerW).MaxWidth(innerW).MaxHeight(1).Render("▸ " + row)
+				parts = append(parts, renderSelectedRow("▸ "+row, innerW))
 			} else {
-				row = "  " + row
+				parts = append(parts, "  "+isolateIfRTL(row))
 			}
-			parts = append(parts, row)
 		}
 	}
 
-	// Wrap/clamp composer input lines so multi-line or long drafts never overflow innerH.
 	availLines := max(1, innerH-len(parts))
 	if m.focus != FocusComposer && m.composer == "" {
 		parts = append(parts, styleDim.Render(trimCells("Press 'i' or Tab to compose a message...", innerW)))
 	} else {
-		raw := "> " + m.composer
+		r := []rune(m.composer)
+		m.clampComposerCursor()
+		var display string
 		if m.focus == FocusComposer {
-			raw += "▌"
+			display = "> " + string(r[:m.composerCursor]) + "▌" + string(r[m.composerCursor:])
+		} else {
+			display = "> " + m.composer
 		}
-		wrapped := wrapToCellWidth(raw, max(6, innerW))
+		wrapped := wrapToCellWidth(display, max(6, innerW))
 		if len(wrapped) > availLines {
 			wrapped = wrapped[len(wrapped)-availLines:]
 		}
-		parts = append(parts, wrapped...)
-	}
-
-	for len(parts) < innerH {
-		parts = append(parts, "")
+		for _, wl := range wrapped {
+			parts = append(parts, isolateIfRTL(wl))
+		}
 	}
 	if len(parts) > innerH {
 		parts = parts[:innerH]
 	}
-
-	box := stylePane
-	if m.focus == FocusComposer {
-		box = stylePaneFocused
-	}
-	return box.Width(innerW).MaxWidth(innerW + 2).Height(innerH).MaxHeight(innerH + 2).Render(strings.Join(parts, "\n"))
+	return renderBoxLines(parts, innerW, innerH, m.focus == FocusComposer)
 }
 
 func (m *Model) renderOverlay(bodyH int) string {
@@ -377,7 +458,7 @@ func (m *Model) renderOverlay(bodyH int) string {
 		cands := m.filteredJumpChats()
 		var lines []string
 		lines = append(lines, lipgloss.NewStyle().Bold(true).Render("Quick Jump (Chats & Contacts)"))
-		lines = append(lines, trimCells("> "+m.jumpQuery+"▌", innerW))
+		lines = append(lines, trimCells("> "+sanitizeSingleLine(m.jumpQuery)+"▌", innerW))
 		lines = append(lines, "")
 		maxItems := max(1, min(12, bodyH-8))
 		start := 0
@@ -392,9 +473,9 @@ func (m *Model) renderOverlay(bodyH int) string {
 			}
 			label = trimCells(sanitizeSingleLine(label), max(6, innerW-2))
 			if i == m.jumpIdx {
-				lines = append(lines, styleSelectedRow.Width(innerW).MaxWidth(innerW).MaxHeight(1).Render("▸ "+label))
+				lines = append(lines, renderSelectedRow("▸ "+label, innerW))
 			} else {
-				lines = append(lines, "  "+label)
+				lines = append(lines, "  "+isolateIfRTL(label))
 			}
 		}
 		if len(cands) == 0 {
@@ -405,7 +486,7 @@ func (m *Model) renderOverlay(bodyH int) string {
 	case OverlaySearch:
 		var lines []string
 		lines = append(lines, lipgloss.NewStyle().Bold(true).Render("Global FTS5 Message Search"))
-		lines = append(lines, trimCells("> "+m.searchQuery+"▌", innerW))
+		lines = append(lines, trimCells("> "+sanitizeSingleLine(m.searchQuery)+"▌", innerW))
 		lines = append(lines, "")
 		maxItems := max(1, min(12, bodyH-8))
 		start := 0
@@ -420,9 +501,9 @@ func (m *Model) renderOverlay(bodyH int) string {
 			}
 			row := trimCells(sanitizeSingleLine(chat)+": "+sanitizeSingleLine(hit.Snippet), max(6, innerW-2))
 			if i == m.searchIdx {
-				lines = append(lines, styleSelectedRow.Width(innerW).MaxWidth(innerW).MaxHeight(1).Render("▸ "+row))
+				lines = append(lines, renderSelectedRow("▸ "+row, innerW))
 			} else {
-				lines = append(lines, "  "+row)
+				lines = append(lines, "  "+isolateIfRTL(row))
 			}
 		}
 		if m.searchQuery != "" && len(m.searchResults) == 0 {
@@ -434,7 +515,7 @@ func (m *Model) renderOverlay(bodyH int) string {
 		var items []string
 		for i, e := range quickEmojis {
 			if i == m.reactIdx {
-				items = append(items, styleSelectedRow.Render(" "+e+" "))
+				items = append(items, styleSelectedBG+" "+e+" "+ansiReset)
 			} else {
 				items = append(items, " "+e+" ")
 			}
@@ -443,53 +524,4 @@ func (m *Model) renderOverlay(bodyH int) string {
 	}
 	box := styleOverlayBox.Width(boxW).MaxWidth(m.width).MaxHeight(bodyH).Render(content)
 	return lipgloss.Place(m.width, bodyH, lipgloss.Center, lipgloss.Center, box)
-}
-
-func sanitizeSingleLine(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\t", " ")
-	return s
-}
-
-func trimCells(s string, maxCells int) string {
-	if maxCells <= 0 {
-		return ""
-	}
-	if ansi.StringWidth(s) <= maxCells {
-		return s
-	}
-	if maxCells == 1 {
-		return ansi.Truncate(s, 1, "")
-	}
-	return ansi.Truncate(s, maxCells, "…")
-}
-
-func wrapToCellWidth(s string, maxCells int) []string {
-	if maxCells <= 0 {
-		return []string{""}
-	}
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	s = strings.ReplaceAll(s, "\t", "  ")
-	wrapped := ansi.Hardwrap(s, maxCells, true)
-	lines := strings.Split(wrapped, "\n")
-	for i, l := range lines {
-		if ansi.StringWidth(l) > maxCells {
-			lines[i] = ansi.Truncate(l, maxCells, "")
-		}
-	}
-	return lines
-}
-
-func clampTotalLines(s string, maxLines int) string {
-	if maxLines <= 0 {
-		return s
-	}
-	lines := strings.Split(s, "\n")
-	if len(lines) > maxLines {
-		lines = lines[:maxLines]
-	}
-	return strings.Join(lines, "\n")
 }
