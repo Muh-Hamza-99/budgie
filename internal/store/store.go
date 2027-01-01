@@ -25,6 +25,9 @@ type Store struct {
 	senderCache  map[string][]byte
 	lidToPN      map[string]string
 	pnToLID      map[string]string
+	jidToName    map[string]string
+	userToName   map[string]string
+	ownUsers     map[string]bool
 }
 
 // Open initializes (and migrates) a read-write WAL SQLite Store at dbPath.
@@ -69,11 +72,15 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		senderCache:  make(map[string][]byte, 64),
 		lidToPN:      make(map[string]string, 128),
 		pnToLID:      make(map[string]string, 128),
+		jidToName:    make(map[string]string, 256),
+		userToName:   make(map[string]string, 256),
+		ownUsers:     make(map[string]bool, 4),
 	}
 	if err := s.preloadLIDMap(ctx); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
+	_ = s.preloadNameCache(ctx)
 	return s, nil
 }
 
@@ -92,13 +99,19 @@ func OpenReadOnly(ctx context.Context, dbPath string) (*Store, error) {
 		_ = rdb.Close()
 		return nil, fmt.Errorf("ping read-only db: %w", err)
 	}
-	return &Store{
-		path:     dbPath,
-		rdb:      rdb,
-		readOnly: true,
-		lidToPN:  make(map[string]string),
-		pnToLID:  make(map[string]string),
-	}, nil
+	s := &Store{
+		path:       dbPath,
+		rdb:        rdb,
+		readOnly:   true,
+		lidToPN:    make(map[string]string, 128),
+		pnToLID:    make(map[string]string, 128),
+		jidToName:  make(map[string]string, 256),
+		userToName: make(map[string]string, 256),
+		ownUsers:   make(map[string]bool, 4),
+	}
+	_ = s.preloadLIDMap(ctx)
+	_ = s.preloadNameCache(ctx)
+	return s, nil
 }
 
 func buildDSN(dbPath string, readOnly bool) string {

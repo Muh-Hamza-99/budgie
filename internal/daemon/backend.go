@@ -37,6 +37,7 @@ type Backend interface {
 	MarkRead(ctx context.Context, chatJID, senderJID string, msgIDs []string) error
 	DownloadMedia(ctx context.Context, msg store.Message, destDir string) (string, error)
 	DownloadHistorySync(ctx context.Context, notif *wire.HistorySyncNotification) (wire.HistorySync, error)
+	FetchGroupParticipants(ctx context.Context, groupJID string) error
 }
 
 // WhatsAppBackend wraps our from-scratch wa/client.Client.
@@ -70,6 +71,15 @@ func (b *WhatsAppBackend) SendText(ctx context.Context, chatJID, text string) (s
 		return "", err
 	}
 	return b.cli.SendText(ctx, j, text)
+}
+
+func (b *WhatsAppBackend) FetchGroupParticipants(ctx context.Context, groupJID string) error {
+	j, err := types.ParseJID(groupJID)
+	if err != nil || !j.IsGroup() {
+		return err
+	}
+	_, _, err = b.cli.FetchGroupParticipants(ctx, j)
+	return err
 }
 
 func (b *WhatsAppBackend) SendFile(ctx context.Context, chatJID, localPath, caption string) (string, store.Message, error) {
@@ -393,3 +403,5 @@ func (f *FakeBackend) DownloadHistorySync(_ context.Context, notif *wire.History
 	}
 	return wire.HistorySync{}, nil
 }
+
+func (f *FakeBackend) FetchGroupParticipants(_ context.Context, _ string) error { return nil }

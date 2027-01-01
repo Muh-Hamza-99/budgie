@@ -259,7 +259,10 @@ func (m *Model) ensureTimelineCache(innerW int) {
 				styled := styleSenderMe.Render("You") + " " + styleDim.Render(ts)
 				allLines = append(allLines, timelineLine{plain: plain, styled: styled, msgIdx: -1})
 			} else {
-				label := msg.SenderJID
+				label := msg.SenderName
+				if label == "" {
+					label = msg.SenderJID
+				}
 				if !chat.IsGroup && chat.Name != "" {
 					label = chat.Name
 				}
@@ -275,6 +278,9 @@ func (m *Model) ensureTimelineCache(innerW int) {
 			q := msg.ReplyToPreview
 			if q == "" {
 				q = msg.ReplyToID
+			}
+			if msg.ReplyToSenderName != "" {
+				q = msg.ReplyToSenderName + ": " + q
 			}
 			cleanQ := trimCells(sanitizeSingleLine(q), max(6, innerW-8))
 			quotePlain := "  | > " + cleanQ
@@ -420,7 +426,11 @@ func (m *Model) renderTimelineLines(startRow, startCol, innerW, innerH int) []st
 func (m *Model) renderComposerLines(startRow, startCol, innerW, innerH int) []string {
 	rows := make([]boxRow, 0, innerH)
 	if m.replyTarget != nil {
-		banner := fmt.Sprintf("Replying to %s: %s  [Esc]", sanitizeSingleLine(m.replyTarget.SenderJID), sanitizeSingleLine(m.replyTarget.TextBody))
+		who := m.replyTarget.SenderName
+		if who == "" {
+			who = m.replyTarget.SenderJID
+		}
+		banner := fmt.Sprintf("Replying to %s: %s  [Esc]", sanitizeSingleLine(who), sanitizeSingleLine(m.replyTarget.TextBody))
 		rows = append(rows, boxRow{
 			content: " " + isolateIfRTL(trimCells(banner, max(6, innerW-2))),
 			bgANSI:  styleReplyBG,

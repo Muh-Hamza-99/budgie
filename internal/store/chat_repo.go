@@ -59,6 +59,9 @@ func (s *Store) UpsertChat(ctx context.Context, c Chat) error {
 		boolToInt(c.IsMuted), c.MuteEndTS, boolToInt(c.IsArchived),
 		c.LastMessageTS, c.LastMessagePreview, c.DraftText,
 	)
+	if err == nil {
+		s.cacheChatName(c)
+	}
 	return err
 }
 
@@ -126,6 +129,12 @@ func (s *Store) GetChat(ctx context.Context, jid string) (Chat, error) {
 	c.IsPinned = isPinned == 1
 	c.IsMuted = isMuted == 1
 	c.IsArchived = isArchived == 1
+	if !c.IsGroup && (c.Name == "" || c.Name == c.JID || isPlaceholderName(c.Name)) {
+		if resolved := s.ResolveDisplayName(c.JID); resolved != "" && resolved != c.JID {
+			c.Name = resolved
+		}
+	}
+	c.LastMessagePreview = s.ResolveMentions(c.LastMessagePreview)
 	return c, nil
 }
 
@@ -164,6 +173,12 @@ func (s *Store) ListChats(ctx context.Context, unreadOnly bool, limit int) ([]Ch
 		c.IsPinned = isPinned == 1
 		c.IsMuted = isMuted == 1
 		c.IsArchived = isArchived == 1
+		if !c.IsGroup && (c.Name == "" || c.Name == c.JID || isPlaceholderName(c.Name)) {
+			if resolved := s.ResolveDisplayName(c.JID); resolved != "" && resolved != c.JID {
+				c.Name = resolved
+			}
+		}
+		c.LastMessagePreview = s.ResolveMentions(c.LastMessagePreview)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -401,7 +416,13 @@ func (s *Store) BatchIngestMessages(ctx context.Context, chats []Chat, msgs []Me
 			return fmt.Errorf("batch upsert msg %s: %w", m.ID, err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, c := range chatMap {
+		s.cacheChatName(c)
+	}
+	return nil
 }
 
 func upsertMessageTx(ctx context.Context, tx *sql.Tx, m Message, incrementUnread bool) error {
@@ -572,6 +593,16 @@ func (s *Store) ListMessages(ctx context.Context, chatJID string, limit int, sin
 		}
 		m.IsFromMe = fromMe == 1
 		m.IsDeleted = isDel == 1
+		if m.IsFromMe {
+			m.SenderName = "You"
+		} else {
+			m.SenderName = s.ResolveDisplayName(m.SenderJID)
+		}
+		if m.ReplyToSender != "" {
+			m.ReplyToSenderName = s.ResolveDisplayName(m.ReplyToSender)
+		}
+		m.TextBody = s.ResolveMentions(m.TextBody)
+		m.ReplyToPreview = s.ResolveMentions(m.ReplyToPreview)
 		msgs = append(msgs, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -679,6 +710,13 @@ func (s *Store) SearchMessages(ctx context.Context, query string, chatJID string
 			return nil, err
 		}
 		r.IsFromMe = fromMe == 1
+		if r.IsFromMe {
+			r.SenderName = "You"
+		} else {
+			r.SenderName = s.ResolveDisplayName(r.SenderJID)
+		}
+		r.TextBody = s.ResolveMentions(r.TextBody)
+		r.Snippet = s.ResolveMentions(r.Snippet)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -723,7 +761,11 @@ func (s *Store) UpsertContact(ctx context.Context, c Contact) error {
 	if name := c.DisplayName(); name != "" && name != c.JID {
 		_, _ = tx.ExecContext(ctx, `UPDATE chats SET name = ? WHERE jid = ? AND (name = '' OR name = jid)`, name, c.JID)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.cacheContactName(c)
+	return nil
 }
 
 // ReplaceGroupParticipants atomically updates the participant list for a group chat.
@@ -771,6 +813,9 @@ func (s *Store) ListGroupParticipants(ctx context.Context, groupJID string) ([]G
 		var p GroupParticipant
 		if err := rows.Scan(&p.GroupJID, &p.ParticipantJID, &p.Role, &p.DisplayName); err != nil {
 			return nil, err
+		}
+		if p.DisplayName == "" || p.DisplayName == p.ParticipantJID || isPlaceholderName(p.DisplayName) {
+			p.DisplayName = s.ResolveDisplayName(p.ParticipantJID)
 		}
 		out = append(out, p)
 	}

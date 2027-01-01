@@ -50,6 +50,9 @@ func (s *Store) SaveDevice(ctx context.Context, d DeviceRecord) error {
 		d.ADVSecret, d.ADVDetails, d.ADVAccountSig, d.ADVAccountSigKey, d.ADVDeviceSig,
 		d.PushName, d.Platform, d.RoutingInfo,
 	)
+	if err == nil {
+		s.recordOwnDeviceLocked(d.JID, d.LID)
+	}
 	return err
 }
 

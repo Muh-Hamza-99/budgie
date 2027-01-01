@@ -454,11 +454,16 @@ func runMessages(ctx context.Context, out *Output, cfg config.Config, args []str
 		return 0
 	}
 	for _, m := range res.Messages {
-		who := m.SenderJID
+		who := m.SenderName
+		if who == "" {
+			who = m.SenderJID
+		}
 		if m.IsFromMe {
 			who = out.Cyan("you")
 		} else if !res.Chat.IsGroup && res.Chat.Name != "" {
 			who = out.Bold(res.Chat.Name)
+		} else {
+			who = out.Bold(who)
 		}
 		body := m.TextBody
 		if m.MediaType != "" {
@@ -583,13 +588,17 @@ func runTail(ctx context.Context, out *Output, cfg config.Config, args []string)
 			chat = evt.ChatJID
 		}
 		body := ""
+		sender := ""
 		if evt.Message != nil {
 			body = evt.Message.TextBody
 			if body == "" && evt.Message.MediaType != "" {
 				body = "[" + evt.Message.MediaType + "]"
 			}
+			if strings.HasSuffix(evt.ChatJID, "@g.us") && evt.Message.SenderName != "" {
+				sender = " (" + evt.Message.SenderName + ")"
+			}
 		}
-		out.Printf("%s %s: %s\n", out.Dim(formatShortTime(evt.Timestamp)), out.Bold(chat), body)
+		out.Printf("%s %s%s: %s\n", out.Dim(formatShortTime(evt.Timestamp)), out.Bold(chat), sender, body)
 		return nil
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {

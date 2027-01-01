@@ -247,3 +247,67 @@ func TestFTS5LatencyAt50KMessages(t *testing.T) {
 		t.Fatalf("FTS5 search too slow: %v", elapsed)
 	}
 }
+
+func TestDisplayNameAndMentionResolution(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "names.db")
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	// Own device JID + LID.
+	if err := s.SaveDevice(ctx, DeviceRecord{
+		JID: "16477866598:18@s.whatsapp.net",
+		LID: "42786799780095:18@lid",
+	}); err != nil {
+		t.Fatalf("SaveDevice: %v", err)
+	}
+
+	// Contact stored by PN, mapped to LID; another stored directly by LID.
+	_ = s.UpsertContact(ctx, Contact{JID: "16473893549@s.whatsapp.net", PushName: "Fatima Qureshi"})
+	_ = s.PutLIDMapping(ctx, "142726075003086@lid", "16473893549@s.whatsapp.net")
+	_ = s.UpsertContact(ctx, Contact{JID: "252681683779709@lid", PushName: "Shahzeb Shahid"})
+	_ = s.UpsertChat(ctx, Chat{JID: "120363001@g.us", Name: "Family", IsGroup: true})
+	_ = s.UpsertMessage(ctx, Message{
+		ID:            "M-1",
+		ChatJID:       "120363001@g.us",
+		SenderJID:     "142726075003086@lid",
+		ReplyToID:     "M-0",
+		ReplyToSender: "252681683779709@lid",
+		ReplyToPreview: "hey @42786799780095",
+		Timestamp:     1700000100,
+		TextBody:      "happy birthday @42786799780095 and @252681683779709, cc test@142726075003086.com @142726075003086!",
+	}, false)
+
+	// Re-open in read-only mode to verify preloadNameCache on fresh opens too.
+	ro, err := OpenReadOnly(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer ro.Close()
+
+	if got := ro.ResolveDisplayName("14165872425@s.whatsapp.net"); got != "+14165872425" {
+		t.Fatalf("unknown PN format = %q, want +14165872425", got)
+	}
+
+	msgs, err := ro.ListMessages(ctx, "120363001@g.us", 10, 0)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("ListMessages: %+v err=%v", msgs, err)
+	}
+	m := msgs[0]
+	if m.SenderName != "Fatima Qureshi" {
+		t.Fatalf("SenderName = %q, want Fatima Qureshi", m.SenderName)
+	}
+	if m.ReplyToSenderName != "Shahzeb Shahid" {
+		t.Fatalf("ReplyToSenderName = %q, want Shahzeb Shahid", m.ReplyToSenderName)
+	}
+	if m.ReplyToPreview != "hey @You" {
+		t.Fatalf("ReplyToPreview = %q, want 'hey @You'", m.ReplyToPreview)
+	}
+	wantBody := "happy birthday @You and @Shahzeb Shahid, cc test@142726075003086.com @Fatima Qureshi!"
+	if m.TextBody != wantBody {
+		t.Fatalf("TextBody = %q\nwant      %q", m.TextBody, wantBody)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -313,14 +314,26 @@ func (d *Daemon) ingestIncomingMessage(ctx context.Context, e waClient.EventMess
 	}
 
 	chat, _ := d.store.GetChat(ctx, chatJID)
+	pubMsg := msg
+	if pubMsg.IsFromMe {
+		pubMsg.SenderName = "You"
+	} else {
+		pubMsg.SenderName = d.store.ResolveDisplayName(pubMsg.SenderJID)
+	}
+	if pubMsg.ReplyToSender != "" {
+		pubMsg.ReplyToSenderName = d.store.ResolveDisplayName(pubMsg.ReplyToSender)
+	}
+	pubMsg.TextBody = d.store.ResolveMentions(pubMsg.TextBody)
+	pubMsg.ReplyToPreview = d.store.ResolveMentions(pubMsg.ReplyToPreview)
+
 	d.publish(ipc.Event{
 		Type:      "message",
 		ChatJID:   chatJID,
 		ChatName:  chat.Name,
 		SenderJID: senderJID,
-		MessageID: msg.ID,
-		Timestamp: msg.Timestamp,
-		Message:   &msg,
+		MessageID: pubMsg.ID,
+		Timestamp: pubMsg.Timestamp,
+		Message:   &pubMsg,
 	})
 
 	if !e.IsFromMe && d.onNotify != nil && d.cfg.NotificationsEnabled && !chat.IsMuted {
@@ -402,7 +415,14 @@ func (d *Daemon) handleRPC(ctx context.Context, req ipc.Request, sendStream func
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, err
 		}
-		return d.store.ListGroupParticipants(ctx, p.ChatJID)
+		parts, err := d.store.ListGroupParticipants(ctx, p.ChatJID)
+		if err == nil && len(parts) == 0 && strings.HasSuffix(p.ChatJID, "@g.us") && d.backend.IsConnected() {
+			gctx, gcancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = d.backend.FetchGroupParticipants(gctx, p.ChatJID)
+			gcancel()
+			parts, err = d.store.ListGroupParticipants(ctx, p.ChatJID)
+		}
+		return parts, err
 
 	case ipc.MethodMessagesList:
 		var p ipc.MessagesListParams

@@ -17,26 +17,28 @@ type Chat struct {
 
 // Message represents a chat message row with optional media metadata.
 type Message struct {
-	ID              string     `json:"id"`
-	ChatJID         string     `json:"chat_jid"`
-	SenderJID       string     `json:"sender_jid"`
-	Timestamp       int64      `json:"timestamp"`
-	TextBody        string     `json:"text_body"`
-	MediaType       string     `json:"media_type,omitempty"`
-	MediaPath       string     `json:"media_path,omitempty"`
-	MediaMime       string     `json:"media_mime,omitempty"`
-	MediaSize       int64      `json:"media_size,omitempty"`
-	MediaDirectPath string     `json:"media_direct_path,omitempty"`
-	MediaKey        []byte     `json:"-"`
-	MediaSHA256     []byte     `json:"-"`
-	MediaEncSHA256  []byte     `json:"-"`
-	ReplyToID       string     `json:"reply_to_id,omitempty"`
-	ReplyToSender   string     `json:"reply_to_sender,omitempty"`
-	ReplyToPreview  string     `json:"reply_to_preview,omitempty"`
-	IsFromMe        bool       `json:"is_from_me"`
-	Status          string     `json:"status"`
-	IsDeleted       bool       `json:"is_deleted,omitempty"`
-	Reactions       []Reaction `json:"reactions,omitempty"`
+	ID                string     `json:"id"`
+	ChatJID           string     `json:"chat_jid"`
+	SenderJID         string     `json:"sender_jid"`
+	SenderName        string     `json:"sender_name,omitempty"`
+	Timestamp         int64      `json:"timestamp"`
+	TextBody          string     `json:"text_body"`
+	MediaType         string     `json:"media_type,omitempty"`
+	MediaPath         string     `json:"media_path,omitempty"`
+	MediaMime         string     `json:"media_mime,omitempty"`
+	MediaSize         int64      `json:"media_size,omitempty"`
+	MediaDirectPath   string     `json:"media_direct_path,omitempty"`
+	MediaKey          []byte     `json:"-"`
+	MediaSHA256       []byte     `json:"-"`
+	MediaEncSHA256    []byte     `json:"-"`
+	ReplyToID         string     `json:"reply_to_id,omitempty"`
+	ReplyToSender     string     `json:"reply_to_sender,omitempty"`
+	ReplyToSenderName string     `json:"reply_to_sender_name,omitempty"`
+	ReplyToPreview    string     `json:"reply_to_preview,omitempty"`
+	IsFromMe          bool       `json:"is_from_me"`
+	Status            string     `json:"status"`
+	IsDeleted         bool       `json:"is_deleted,omitempty"`
+	Reactions         []Reaction `json:"reactions,omitempty"`
 }
 
 // Reaction represents an emoji reaction on a message.
@@ -50,14 +52,15 @@ type Reaction struct {
 
 // SearchResult represents a single FTS5 search hit.
 type SearchResult struct {
-	MessageID string `json:"message_id"`
-	ChatJID   string `json:"chat_jid"`
-	ChatName  string `json:"chat_name"`
-	SenderJID string `json:"sender_jid"`
-	Timestamp int64  `json:"timestamp"`
-	TextBody  string `json:"text_body"`
-	Snippet   string `json:"snippet"`
-	IsFromMe  bool   `json:"is_from_me"`
+	MessageID  string `json:"message_id"`
+	ChatJID    string `json:"chat_jid"`
+	ChatName   string `json:"chat_name"`
+	SenderJID  string `json:"sender_jid"`
+	SenderName string `json:"sender_name,omitempty"`
+	Timestamp  int64  `json:"timestamp"`
+	TextBody   string `json:"text_body"`
+	Snippet    string `json:"snippet"`
+	IsFromMe   bool   `json:"is_from_me"`
 }
 
 // Contact stores contact display names and LID/PN linkage.
