@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="business" class="scroll-smooth">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Implementation Guide — budgie</title>
+  <meta name="description" content="A step-by-step engineering guide to how budgie implements the WhatsApp Multi-Device Web protocol, Signal E2EE, SQLite FTS5, and a Bubble Tea TUI from scratch in pure Go." />
+  <link rel="icon" type="image/svg+xml" href="./budgie.svg" />
+
+  <link href="https://cdn.jsdelivr.net/npm/daisyui@5" rel="stylesheet" type="text/css" />
+  <link href="https://cdn.jsdelivr.net/npm/daisyui@5/themes.css" rel="stylesheet" type="text/css" />
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.8/dist/cdn.min.js"></script>
+  <style>[x-cloak] { display: none !important; }</style>
+</head>
+
+<body class="min-h-screen bg-base-100 text-base-content antialiased" x-data="implApp()">
+  <div class="mx-auto max-w-3xl px-6 sm:px-10">
+
+    <!-- Navbar -->
+    <header class="navbar px-0 py-6">
+      <div class="flex-1 flex items-center">
+        <a href="./index.html" aria-label="budgie" class="inline-flex items-center hover:opacity-90 transition-opacity">
+          <img src="./budgie.svg" alt="budgie" class="h-14 w-14" />
+        </a>
+      </div>
+      <div class="flex items-center gap-2">
+        <a href="./index.html#install" class="btn btn-ghost btn-sm">Install</a>
+        <a :href="repoUrl" target="_blank" rel="noopener" aria-label="GitHub" class="btn btn-ghost btn-sm btn-square">
+          <svg class="h-5 w-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+          </svg>
+        </a>
+      </div>
+    </header>
+
+    <main class="py-12 space-y-16">
+
+      <!-- Intro -->
+      <section class="space-y-4">
+        <a href="./index.html" class="text-xs font-mono text-base-content/60 link link-hover">&larr; Home</a>
+        <h1 class="text-3xl sm:text-4xl font-bold tracking-tight">Implementation Guide</h1>
+        <p class="text-sm sm:text-base text-base-content/75 max-w-xl leading-relaxed">
+          How <code class="font-mono">budgie</code> implements the WhatsApp Multi-Device Web protocol, Signal E2EE, local WAL/FTS5 storage, and a flicker-free TUI from scratch in pure Go (<code class="font-mono">CGO_ENABLED=0</code>).
+        </p>
+
+        <!-- Chapter Index -->
+        <div class="grid sm:grid-cols-2 gap-2 pt-2 text-xs font-mono">
+          <a href="#architecture" class="card bg-base-200 border border-base-300 hover:border-primary/50 transition-colors px-3.5 py-2.5">01. Split Daemon &amp; Socket IPC</a>
+          <a href="#transport" class="card bg-base-200 border border-base-300 hover:border-primary/50 transition-colors px-3.5 py-2.5">02. Noise_XX &amp; WebSocket Framing</a>
+          <a href="#codec" class="card bg-base-200 border border-base-300 hover:border-primary/50 transition-colors px-3.5 py-2.5">03. Binary XML &amp; Wire Protobufs</a>
+          <a href="#pairing" class="card bg-base-200 border border-base-300 hover:border-primary/50 transition-colors px-3.5 py-2.5">04. Companion QR Pairing &amp; PreKeys</a>
+          <a href="#signal" class="card bg-base-200 border border-base-300 hover:border-primary/50 transition-colors px-3.5 py-2.5">05. Signal E2EE, LIDs &amp; Group Keys</a>
+          <a href="#storage" class="card bg-base-200 border border-base-300 hover:border-primary/50 transition-colors px-3.5 py-2.5">06. SQLite WAL, FTS5 &amp; Name Cache</a>
+          <a href="#tui" class="card bg-base-200 border border-base-300 hover:border-primary/50 transition-colors px-3.5 py-2.5 sm:col-span-2">07. Rate-Limited Queue &amp; Anchored TUI Renderer</a>
+        </div>
+      </section>
+
+      <!-- Step 01 -->
+      <section id="architecture" class="space-y-4">
+        <div class="flex items-baseline gap-2.5">
+          <span class="font-mono text-xs text-primary">01</span>
+          <h2 class="text-xl font-semibold">Split Daemon &amp; Unix Socket IPC</h2>
+        </div>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          Opening a fresh WhatsApp Noise WebSocket on every CLI command adds seconds of handshake latency and causes reconnection churn. Budgie splits the single binary into a long-lived background daemon (<code class="font-mono">budgie daemon run</code>) and a thin CLI/TUI frontend that talks to it over a <code class="font-mono">0600</code> Unix domain socket using newline-delimited JSON (NDJSON).
+        </p>
+        <div class="mockup-code bg-base-200 border border-base-300 text-xs">
+          <pre data-prefix=" "><code>CLI / Bubble Tea TUI  (cold start &lt; 8ms, auto-spawns daemon)</code></pre>
+          <pre data-prefix=" "><code>   │  NDJSON RPC + streaming events (0600 Unix domain socket)</code></pre>
+          <pre data-prefix=" "><code>   ▼</code></pre>
+          <pre data-prefix=" "><code>budgie daemon</code></pre>
+          <pre data-prefix=" "><code>   ├── internal/wa/       Noise_XX WS · Binary XML · Signal E2EE · Media</code></pre>
+          <pre data-prefix=" "><code>   ├── internal/sendqueue Sequential outbound queue (300–900ms jitter)</code></pre>
+          <pre data-prefix=" "><code>   └── internal/store     Pure-Go SQLite WAL (1 writer + RO pool + FTS5)</code></pre>
+        </div>
+        <p class="text-xs text-base-content/70 leading-relaxed">
+          <strong>Key detail:</strong> Streaming RPCs (<code class="font-mono">auth.login</code>, <code class="font-mono">events.subscribe</code>) watch for client socket EOF in <code class="font-mono">internal/ipc/server.go</code> so pressing <code class="font-mono">Ctrl+C</code> cancels the server handler immediately instead of leaking goroutines.
+        </p>
+      </section>
+
+      <!-- Step 02 -->
+      <section id="transport" class="space-y-4">
+        <div class="flex items-baseline gap-2.5">
+          <span class="font-mono text-xs text-primary">02</span>
+          <h2 class="text-xl font-semibold">Noise_XX Handshake &amp; WebSocket Framing</h2>
+        </div>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          WhatsApp Web speaks a custom binary framing layer over <code class="font-mono">wss://web.whatsapp.com/ws/chat</code>. Every frame starts with a 3-byte big-endian payload length; the very first packet prepends the 4-byte prologue <code class="font-mono">WA\x06\x03</code> (plus optional edge routing info).
+        </p>
+        <ol class="list-decimal list-inside space-y-2 text-xs sm:text-sm text-base-content/80">
+          <li><strong>ClientHello:</strong> Generate an ephemeral Curve25519 keypair and send it inside a <code class="font-mono">HandshakeMessage</code>.</li>
+          <li><strong>ServerHello &amp; Cert Chain:</strong> Derive shared secrets via <code class="font-mono">Noise_XX_25519_AESGCM_SHA256</code>, decrypt the server static key and certificate payload, and verify the intermediate + leaf signatures against WhatsApp's pinned Ed25519 root key (<code class="font-mono">internal/wa/xeddsa</code>).</li>
+          <li><strong>ClientFinish:</strong> Encrypt our static Noise public key and the serialized <code class="font-mono">ClientPayload</code> (either companion registration data or paired JID/device credentials) and split the symmetric cipher state into read/write AES-GCM keys with incrementing nonces.</li>
+        </ol>
+        <div class="card bg-base-200 border border-base-300 p-4 text-xs text-base-content/75">
+          <strong class="text-base-content">Gotcha:</strong> In <code class="font-mono">ClientPayload</code>, set <code class="font-mono">passive=false</code> and send a post-connect <code class="font-mono">&lt;iq xmlns="passive" type="set"&gt;&lt;active/&gt;&lt;/iq&gt;</code> right after <code class="font-mono">&lt;success/&gt;</code>. Without <code class="font-mono">&lt;active/&gt;</code>, the primary phone never pushes initial history chunks and unlinks after ~90s.
+        </div>
+      </section>
+
+      <!-- Step 03 -->
+      <section id="codec" class="space-y-4">
+        <div class="flex items-baseline gap-2.5">
+          <span class="font-mono text-xs text-primary">03</span>
+          <h2 class="text-xl font-semibold">Binary XML Codec &amp; Hand-Crafted Wire Protobufs</h2>
+        </div>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          Once Noise transport encryption is active, every stanza is a compressed Binary XML tree (<code class="font-mono">internal/wa/binary</code>): byte 0 holds flags (bit 1 = zlib compressed), followed by list tags, single-byte and double-byte token dictionaries, packed nibble/hex strings, and typed JID tokens (<code class="font-mono">JID_PAIR</code>, <code class="font-mono">AD_JID</code>).
+        </p>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          Rather than pulling in generated reflection-heavy protobuf descriptors, <code class="font-mono">internal/wa/wire</code> implements zero-reflection manual protobuf readers and writers for the exact messages needed (handshake, ADV device identity, E2E messages, HistorySync, and AppState syncd patches). That keeps the final static binary at 12 MB and idle daemon RSS around 18 MB.
+        </p>
+        <div class="card bg-base-200 border border-base-300 p-4 text-xs text-base-content/75">
+          <strong class="text-base-content">Gotcha:</strong> Always preserve typed <code class="font-mono">types.JID</code> values on outgoing <code class="font-mono">&lt;ack&gt;</code> attributes (<code class="font-mono">to</code>, <code class="font-mono">participant</code>, <code class="font-mono">recipient</code>) and omit empty <code class="font-mono">type</code> attributes on delivery receipts. Encoding <code class="font-mono">to</code> as a plain string causes WhatsApp servers to ignore the ack and head-of-line block the offline delivery queue.
+        </div>
+      </section>
+
+      <!-- Step 04 -->
+      <section id="pairing" class="space-y-4">
+        <div class="flex items-baseline gap-2.5">
+          <span class="font-mono text-xs text-primary">04</span>
+          <h2 class="text-xl font-semibold">Companion QR Pairing (ADV) &amp; PreKeys</h2>
+        </div>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          Pairing links Budgie as an additional device without needing an SMS code (<code class="font-mono">internal/wa/client/pair.go</code>):
+        </p>
+        <ol class="list-decimal list-inside space-y-2 text-xs sm:text-sm text-base-content/80">
+          <li><strong>QR Rotation:</strong> WhatsApp pushes a <code class="font-mono">pair-device</code> IQ containing 6 ref tokens. Budgie renders one QR at a time (60s first, 20s each subsequent) using a pure-Go QR encoder (<code class="font-mono">internal/qr</code>) with gap-free ANSI half-blocks or Kitty PNG graphics.</li>
+          <li><strong>ADV Verification:</strong> After scanning, WhatsApp sends <code class="font-mono">pair-success</code> containing an <code class="font-mono">ADVSignedDeviceIdentityHMAC</code>. Verify the HMAC-SHA256 with our 32-byte ADV secret, verify the phone's XEdDSA account signature over <code class="font-mono">0x0600 || details || identityPub</code>, then counter-sign with our companion identity key.</li>
+          <li><strong>515 Restart &amp; PreKey Upload:</strong> WhatsApp immediately closes the socket with expected <code class="font-mono">stream:error code="515"</code>. Reconnect using the saved JID/LID, upload 812 Curve25519 one-time prekeys + signed prekey, send <code class="font-mono">&lt;active/&gt;</code>, and acknowledge <code class="font-mono">peer_msg</code> / <code class="font-mono">hist_sync</code> receipts so the phone finishes syncing history.</li>
+        </ol>
+      </section>
+
+      <!-- Step 05 -->
+      <section id="signal" class="space-y-4">
+        <div class="flex items-baseline gap-2.5">
+          <span class="font-mono text-xs text-primary">05</span>
+          <h2 class="text-xl font-semibold">Signal Protocol E2EE, LIDs &amp; Group Sender Keys</h2>
+        </div>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          All message payloads use Signal Protocol v3 implemented from scratch in <code class="font-mono">internal/wa/signal</code> (X3DH key agreement, Double Ratchet with out-of-order skipped message keys, and Sender Keys for groups) with WhatsApp's random 1&ndash;16 byte PKCS-style padding.
+        </p>
+        <div class="grid sm:grid-cols-2 gap-3 text-xs">
+          <div class="card bg-base-200 border border-base-300 p-4 space-y-1.5">
+            <h3 class="font-semibold text-base-content">1:1 Direct Messages</h3>
+            <p class="text-base-content/75 leading-relaxed">
+              Resolve target PN to LID (<code class="font-mono">usync</code> + <code class="font-mono">peer_recipient_pn</code>), query active device lists, fetch missing PreKey bundles, encrypt a <code class="font-mono">DeviceSentMessage</code> copy for own other devices, and attach <code class="font-mono">&lt;device-identity&gt;</code> whenever any recipient uses <code class="font-mono">pkmsg</code>.
+            </p>
+          </div>
+          <div class="card bg-base-200 border border-base-300 p-4 space-y-1.5">
+            <h3 class="font-semibold text-base-content">Group Messages &amp; Retries</h3>
+            <p class="text-base-content/75 leading-relaxed">
+              Fetch group members via <code class="font-mono">w:g2</code> IQ, encrypt the body once with our <code class="font-mono">SenderKey</code> (<code class="font-mono">skmsg</code>), fan out <code class="font-mono">SenderKeyDistributionMessage</code> 1:1 to every member device, set <code class="font-mono">phash</code>, and handle <code class="font-mono">&lt;receipt type="retry"&gt;</code> in both directions to self-heal stale sessions.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 06 -->
+      <section id="storage" class="space-y-4">
+        <div class="flex items-baseline gap-2.5">
+          <span class="font-mono text-xs text-primary">06</span>
+          <h2 class="text-xl font-semibold">Pure-Go SQLite WAL, FTS5 &amp; Name Resolution</h2>
+        </div>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          Budgie uses <code class="font-mono">modernc.org/sqlite</code> (zero CGO, built-in FTS5) configured with two pools in <code class="font-mono">internal/store</code>: a single serialized writer (<code class="font-mono">MaxOpenConns(1)</code>) and a concurrent <code class="font-mono">mode=ro</code> reader pool so CLI reads and FTS5 queries never block daemon writes.
+        </p>
+        <ul class="list-disc list-inside space-y-1.5 text-xs sm:text-sm text-base-content/80">
+          <li><strong>Sub-millisecond search:</strong> SQLite triggers mirror <code class="font-mono">messages.text_body</code> into <code class="font-mono">messages_fts</code> (benchmarked at 0.25ms across 50,000 messages).</li>
+          <li><strong>Write-through crypto caches:</strong> Hot Signal sessions and SenderKeys live in bounded in-memory maps backed by <code class="font-mono">wa_sessions</code> / <code class="font-mono">wa_sender_keys</code>.</li>
+          <li><strong>O(1) Name &amp; Mention Resolver:</strong> <code class="font-mono">internal/store/names.go</code> preloads <code class="font-mono">contacts</code>, 1:1 <code class="font-mono">chats</code>, <code class="font-mono">wa_lid_map</code>, and own <code class="font-mono">wa_device</code> JID/LID to resolve sender names and rewrite raw <code class="font-mono">@&lt;lid&gt;</code> mentions on read without mutating raw DB history.</li>
+        </ul>
+      </section>
+
+      <!-- Step 07 -->
+      <section id="tui" class="space-y-4">
+        <div class="flex items-baseline gap-2.5">
+          <span class="font-mono text-xs text-primary">07</span>
+          <h2 class="text-xl font-semibold">Rate-Limited Queue &amp; Anchored TUI Renderer</h2>
+        </div>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          All outbound sends flow through <code class="font-mono">internal/sendqueue</code>, enforcing strict sequential execution with 300&ndash;900ms randomized jitter while the TUI immediately renders an optimistic bubble so typing never stalls.
+        </p>
+        <p class="text-sm text-base-content/80 leading-relaxed">
+          In <code class="font-mono">internal/tui</code>, wrapped message lines are cached by <code class="font-mono">(chatJID, msgGen, width)</code> so keypresses only slice the visible viewport (~0.1ms/frame). To prevent terminal line-wrap drift from ZWJ emojis (<code class="font-mono">👨🏽‍💻</code>), Arabic/RTL text, or VT100 bottom-right corner auto-scroll, every row is rendered with explicit ANSI cursor positioning (<code class="font-mono">\x1b[row;colH</code>), auto-wrap disabled during row writes (<code class="font-mono">\x1b[?7l</code>), RTL BiDi isolates (<code class="font-mono">LRI/PDI</code>), and conservative grapheme cell widths (<code class="font-mono">rivo/uniseg</code>).
+        </p>
+      </section>
+
+      <!-- Cross-link -->
+      <section class="card bg-base-200 border border-base-300 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h3 class="font-semibold text-sm">Ready to try it?</h3>
+          <p class="text-xs text-base-content/70 mt-0.5">Check the command reference, flags, and Vim keybindings.</p>
+        </div>
+        <a href="./docs.html" class="btn btn-primary btn-sm whitespace-nowrap">Read Docs &rarr;</a>
+      </section>
+
+    </main>
+
+    <!-- Footer -->
+    <footer class="py-10 flex items-center justify-between text-xs text-base-content/60">
+      <span class="font-mono">budgie · open source</span>
+      <div class="flex items-center gap-4">
+        <a href="./index.html" class="link link-hover">Home</a>
+        <a href="./docs.html" class="link link-hover">Docs</a>
+        <a :href="repoUrl" target="_blank" rel="noopener" aria-label="GitHub" class="hover:text-base-content transition-colors">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+          </svg>
+        </a>
+      </div>
+    </footer>
+
+  </div>
+
+  <script>
+    function implApp() {
+      return {
+        repoUrl: 'https://github.com/Muh-Hamza-99/budgie'
+      };
+    }
+  </script>
+</body>
+</html>

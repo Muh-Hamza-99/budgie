@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="business" class="scroll-smooth">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Docs — budgie</title>
+  <meta name="description" content="CLI commands, flags, TUI keybindings, and local configuration reference for budgie." />
+  <link rel="icon" type="image/svg+xml" href="./budgie.svg" />
+
+  <link href="https://cdn.jsdelivr.net/npm/daisyui@5" rel="stylesheet" type="text/css" />
+  <link href="https://cdn.jsdelivr.net/npm/daisyui@5/themes.css" rel="stylesheet" type="text/css" />
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.8/dist/cdn.min.js"></script>
+  <style>[x-cloak] { display: none !important; }</style>
+</head>
+
+<body class="min-h-screen bg-base-100 text-base-content antialiased" x-data="docsApp()">
+  <div class="mx-auto max-w-3xl px-6 sm:px-10">
+
+    <!-- Navbar -->
+    <header class="navbar px-0 py-6">
+      <div class="flex-1 flex items-center">
+        <a href="./index.html" aria-label="budgie" class="inline-flex items-center hover:opacity-90 transition-opacity">
+          <img src="./budgie.svg" alt="budgie" class="h-14 w-14" />
+        </a>
+      </div>
+      <div class="flex items-center gap-2">
+        <a href="./index.html#install" class="btn btn-ghost btn-sm">Install</a>
+        <a :href="repoUrl" target="_blank" rel="noopener" aria-label="GitHub" class="btn btn-ghost btn-sm btn-square">
+          <svg class="h-5 w-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+          </svg>
+        </a>
+      </div>
+    </header>
+
+    <main class="py-12 space-y-16">
+
+      <!-- Intro -->
+      <section class="space-y-4">
+        <a href="./index.html" class="text-xs font-mono text-base-content/60 link link-hover">&larr; Home</a>
+        <h1 class="text-3xl sm:text-4xl font-bold tracking-tight">Documentation</h1>
+        <p class="text-sm sm:text-base text-base-content/75 max-w-xl">
+          CLI commands, Unix piping, interactive TUI keybindings, and local storage paths.
+        </p>
+        <div class="flex flex-wrap gap-2 pt-1 text-xs font-mono">
+          <a href="#auth" class="btn btn-ghost btn-xs bg-base-200">Auth &amp; Daemon</a>
+          <a href="#cli" class="btn btn-ghost btn-xs bg-base-200">Reading &amp; Search</a>
+          <a href="#sending" class="btn btn-ghost btn-xs bg-base-200">Sending</a>
+          <a href="#tui" class="btn btn-ghost btn-xs bg-base-200">TUI Keys</a>
+          <a href="#paths" class="btn btn-ghost btn-xs bg-base-200">Paths &amp; Reset</a>
+        </div>
+      </section>
+
+      <!-- Global Flags -->
+      <section class="space-y-3">
+        <h2 class="text-lg font-semibold">Global Flags</h2>
+        <p class="text-xs text-base-content/70">
+          Pass before any subcommand. Non-TTY <code class="font-mono">stdout</code> automatically strips ANSI colors for clean shell piping.
+        </p>
+        <div class="overflow-x-auto card bg-base-200 border border-base-300">
+          <table class="table table-sm text-xs">
+            <tbody>
+              <tr><td class="font-mono text-primary whitespace-nowrap">--json</td><td>Emit structured JSON (NDJSON for <code class="font-mono">tail</code>)</td></tr>
+              <tr><td class="font-mono text-primary whitespace-nowrap">--no-color</td><td>Disable ANSI escape codes</td></tr>
+              <tr><td class="font-mono text-primary whitespace-nowrap">--db &lt;path&gt;</td><td>Override local SQLite database path</td></tr>
+              <tr><td class="font-mono text-primary whitespace-nowrap">--socket &lt;path&gt;</td><td>Override daemon Unix socket path</td></tr>
+              <tr><td class="font-mono text-primary whitespace-nowrap">-v, --version</td><td>Print version and exit</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Auth & Daemon -->
+      <section id="auth" class="space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-lg font-semibold">Auth &amp; Daemon</h2>
+          <button type="button" class="btn btn-ghost btn-xs font-mono" @click="copy('auth', snippets.auth)" x-text="copied === 'auth' ? 'Copied' : 'Copy'"></button>
+        </div>
+        <p class="text-xs text-base-content/75 leading-relaxed">
+          Budgie runs a lightweight background sync daemon. Any CLI or TUI invocation auto-spawns it if it isn't running.
+        </p>
+        <div class="mockup-code bg-base-200 border border-base-300 text-xs">
+          <pre data-prefix="$"><code>budgie auth login              # scan QR in WhatsApp -&gt; Linked Devices</code></pre>
+          <pre data-prefix="$"><code>budgie auth login --solid      # 2-space solid QR blocks if fonts show seams</code></pre>
+          <pre data-prefix="$"><code>budgie auth status             # connection state, device JID, platform</code></pre>
+          <pre data-prefix="$"><code>budgie auth logout             # unlink companion device &amp; clear keys</code></pre>
+          <pre data-prefix="$"><code>budgie daemon start|stop|status|logs</code></pre>
+          <pre data-prefix="$"><code>budgie daemon install          # generate launchd / systemd user service</code></pre>
+        </div>
+      </section>
+
+      <!-- Reading, Search & Streaming -->
+      <section id="cli" class="space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-lg font-semibold">Reading, Search &amp; Streaming</h2>
+          <button type="button" class="btn btn-ghost btn-xs font-mono" @click="copy('read', snippets.read)" x-text="copied === 'read' ? 'Copied' : 'Copy'"></button>
+        </div>
+        <p class="text-xs text-base-content/75 leading-relaxed">
+          <code class="font-mono">&lt;chat-query&gt;</code> accepts an exact JID, contact/group name, or fuzzy match. Sender display names and <code class="font-mono">@mention</code> identifiers are automatically resolved.
+        </p>
+        <div class="mockup-code bg-base-200 border border-base-300 text-xs">
+          <pre data-prefix="$"><code>budgie chats list [--unread] [--limit 50] [--json]</code></pre>
+          <pre data-prefix="$"><code>budgie messages list "Engineering" [--limit 50] [--since 24h] [--json]</code></pre>
+          <pre data-prefix="$"><code>budgie search "deployment" [--chat "Engineering"] [--limit 25] [--json]</code></pre>
+          <pre data-prefix="$"><code>budgie tail [--chat "Engineering"] [--json] | jq -r '.message.text_body'</code></pre>
+        </div>
+      </section>
+
+      <!-- Sending & Actions -->
+      <section id="sending" class="space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-lg font-semibold">Sending &amp; Actions</h2>
+          <button type="button" class="btn btn-ghost btn-xs font-mono" @click="copy('send', snippets.send)" x-text="copied === 'send' ? 'Copied' : 'Copy'"></button>
+        </div>
+        <p class="text-xs text-base-content/75 leading-relaxed">
+          Outbound messages go through a strict sequential queue with randomized human-like jitter (300&ndash;900ms) to minimize account rate-limit risk.
+        </p>
+        <div class="mockup-code bg-base-200 border border-base-300 text-xs">
+          <pre data-prefix="$"><code>budgie send "Mom" "On my way"</code></pre>
+          <pre data-prefix="$"><code>echo "build passed" | budgie send "Team"</code></pre>
+          <pre data-prefix="$"><code>budgie send "Team" --file ./chart.png --caption "Q4 metrics"</code></pre>
+          <pre data-prefix="$"><code>budgie reply &lt;message-id&gt; "Sounds good"</code></pre>
+          <pre data-prefix="$"><code>budgie react &lt;message-id&gt; "👍"</code></pre>
+          <pre data-prefix="$"><code>budgie read "Engineering"</code></pre>
+        </div>
+      </section>
+
+      <!-- Interactive TUI -->
+      <section id="tui" class="space-y-4">
+        <h2 class="text-lg font-semibold">Interactive TUI Keybindings</h2>
+        <p class="text-xs text-base-content/75 leading-relaxed">
+          Run <code class="font-mono">budgie</code> with no arguments (or <code class="font-mono">budgie tui</code>). Terminals narrower than 90 columns auto-collapse the sidebar into a toggleable overlay (<code class="font-mono">Ctrl+B</code>).
+        </p>
+        <div class="overflow-x-auto card bg-base-200 border border-base-300">
+          <table class="table table-sm text-xs">
+            <thead>
+              <tr class="text-base-content/60">
+                <th>Context</th>
+                <th>Key</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>Global</td><td class="font-mono text-primary">/ , Ctrl+P</td><td>Fuzzy quick-jump across chats &amp; contacts</td></tr>
+              <tr><td>Global</td><td class="font-mono text-primary">Ctrl+F</td><td>Global FTS5 full-text message search</td></tr>
+              <tr><td>Global</td><td class="font-mono text-primary">Tab / Shift+Tab</td><td>Cycle focus (sidebar &harr; timeline &harr; composer)</td></tr>
+              <tr><td>Global</td><td class="font-mono text-primary">Ctrl+B</td><td>Toggle sidebar overlay on narrow terminals</td></tr>
+              <tr><td>Global</td><td class="font-mono text-primary">q / Ctrl+C</td><td>Save current draft and quit</td></tr>
+              <tr><td>Sidebar</td><td class="font-mono text-primary">j / k , g / G</td><td>Move selection / jump to top or bottom</td></tr>
+              <tr><td>Sidebar</td><td class="font-mono text-primary">Enter / l</td><td>Open chat and focus timeline</td></tr>
+              <tr><td>Timeline</td><td class="font-mono text-primary">r / e / y</td><td>Reply to / react to / yank (copy) selected message</td></tr>
+              <tr><td>Timeline</td><td class="font-mono text-primary">o</td><td>Download &amp; preview (Kitty/Sixel) or open attachment</td></tr>
+              <tr><td>Timeline</td><td class="font-mono text-primary">i / Enter</td><td>Focus composer</td></tr>
+              <tr><td>Composer</td><td class="font-mono text-primary">Enter / Alt+Enter</td><td>Send message / insert newline</td></tr>
+              <tr><td>Composer</td><td class="font-mono text-primary">@ + Tab</td><td>Group member mention autocomplete</td></tr>
+              <tr><td>Composer</td><td class="font-mono text-primary">Ctrl+A/E/W/U</td><td>Line navigation, delete word, clear line</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Paths & Reset -->
+      <section id="paths" class="space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-lg font-semibold">Local Paths &amp; Full Reset</h2>
+          <button type="button" class="btn btn-ghost btn-xs font-mono" @click="copy('reset', snippets.reset)" x-text="copied === 'reset' ? 'Copied' : 'Copy'"></button>
+        </div>
+        <div class="overflow-x-auto card bg-base-200 border border-base-300">
+          <table class="table table-sm text-xs">
+            <tbody>
+              <tr><td class="font-mono text-primary">~/.local/share/budgie/budgie.db</td><td>SQLite WAL database + FTS5 index + Signal keys</td></tr>
+              <tr><td class="font-mono text-primary">~/.local/share/budgie/budgie.log</td><td>Background daemon logs</td></tr>
+              <tr><td class="font-mono text-primary">~/.cache/budgie/media/</td><td>Lazy-downloaded attachments (7-day TTL)</td></tr>
+              <tr><td class="font-mono text-primary">$XDG_RUNTIME_DIR/budgie.sock</td><td>NDJSON Unix domain socket (<code class="font-mono">0600</code>; <code class="font-mono">/tmp/budgie-&lt;uid&gt;/</code> on macOS)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="mockup-code bg-base-200 border border-base-300 text-xs">
+          <pre data-prefix="$"><code>budgie auth logout &amp;&amp; budgie daemon stop</code></pre>
+          <pre data-prefix="$"><code>rm -rf ~/.local/share/budgie ~/.cache/budgie /tmp/budgie-$(id -u)</code></pre>
+        </div>
+      </section>
+
+      <!-- Cross-link -->
+      <section class="card bg-base-200 border border-base-300 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h3 class="font-semibold text-sm">Under the hood</h3>
+          <p class="text-xs text-base-content/70 mt-0.5">Step-by-step guide to how Budgie implements WhatsApp Multi-Device from scratch in pure Go.</p>
+        </div>
+        <a href="./implementation.html" class="btn btn-primary btn-sm whitespace-nowrap">Implementation Guide &rarr;</a>
+      </section>
+
+    </main>
+
+    <!-- Footer -->
+    <footer class="py-10 flex items-center justify-between text-xs text-base-content/60">
+      <span class="font-mono">budgie · open source</span>
+      <div class="flex items-center gap-4">
+        <a href="./index.html" class="link link-hover">Home</a>
+        <a href="./implementation.html" class="link link-hover">Implementation</a>
+        <a :href="repoUrl" target="_blank" rel="noopener" aria-label="GitHub" class="hover:text-base-content transition-colors">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+          </svg>
+        </a>
+      </div>
+    </footer>
+
+  </div>
+
+  <script>
+    function docsApp() {
+      return {
+        repoUrl: 'https://github.com/Muh-Hamza-99/budgie',
+        copied: '',
+        snippets: {
+          auth: [
+            'budgie auth login',
+            'budgie auth status',
+            'budgie daemon status'
+          ].join('\n'),
+          read: [
+            'budgie chats list --unread --json',
+            'budgie messages list "Engineering" --limit 50',
+            'budgie search "deployment" --limit 25',
+            'budgie tail --json | jq -r \'.message.text_body\''
+          ].join('\n'),
+          send: [
+            'budgie send "Mom" "On my way"',
+            'echo "build passed" | budgie send "Team"',
+            'budgie send "Team" --file ./chart.png --caption "Q4 metrics"'
+          ].join('\n'),
+          reset: [
+            'budgie auth logout && budgie daemon stop',
+            'rm -rf ~/.local/share/budgie ~/.cache/budgie /tmp/budgie-$(id -u)'
+          ].join('\n')
+        },
+        copy(key, text) {
+          const done = () => {
+            this.copied = key;
+            setTimeout(() => { if (this.copied === key) this.copied = ''; }, 1500);
+          };
+          if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(text).then(done);
+          } else {
+            const el = document.createElement('textarea');
+            el.value = text;
+            document.body.appendChild(el);
+            el.select();
+            document.execCommand('copy');
+            document.body.removeChild(el);
+            done();
+          }
+        }
+      };
+    }
+  </script>
+</body>
+</html>
